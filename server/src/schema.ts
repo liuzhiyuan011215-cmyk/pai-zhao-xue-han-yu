@@ -16,6 +16,8 @@ export const photos = sqliteTable("photos", {
 // library, review queue and counts never repeat a word.
 export const words = sqliteTable("words", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  // Photo that originally created this word; NULL for manual and pre-0008 words (never auto-deleted with a photo).
+  originPhotoId: integer("origin_photo_id"),
   korean: text("korean").notNull(),
   koreanKey: text("korean_key").notNull().unique(),
   chinese: text("chinese").notNull(),

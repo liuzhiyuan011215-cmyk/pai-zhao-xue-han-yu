@@ -50,6 +50,13 @@
       "when": 1798377600000,
       "tag": "0007_word_sticker",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798379000000,
+      "tag": "0008_word_origin",
+      "breakpoints": true
     }
   ]
 }

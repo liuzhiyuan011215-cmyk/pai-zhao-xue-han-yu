@@ -190,19 +190,19 @@ function wordOutWithAnchor(
 }
 
 const collocationSchema = z.object({
-  ko: z.string(),
-  zh: z.string(),
+  ko: z.string().max(74),
+  zh: z.string().max(74),
 });
 
 const wordFieldsSchema = z.object({
-  korean: z.string().min(1),
-  chinese: z.string().min(1),
-  romanization: z.string(),
-  pronunciation: z.string().default(""),
-  etymology: z.string().default(""),
+  korean: z.string().trim().min(1).max(60),
+  chinese: z.string().trim().min(1).max(100),
+  romanization: z.string().max(100),
+  pronunciation: z.string().max(100).default(""),
+  etymology: z.string().max(160).default(""),
   collocations: z.array(collocationSchema).max(2).default([]),
-  example_ko: z.string(),
-  example_zh: z.string(),
+  example_ko: z.string().max(300),
+  example_zh: z.string().max(300),
 });
 
 const identifiedItem = wordFieldsSchema.extend({
@@ -228,6 +228,7 @@ async function findOrCreateWord(
   item: z.infer<typeof wordFieldsSchema>,
   existingByKey: Map<string, WordRow>,
   now: Date,
+  originPhotoId: number | null = null,
 ): Promise<{ row: WordRow; isNew: boolean }> {
   const db = ctx.db<typeof schema>();
   const key = koreanKey(item.korean);
@@ -237,6 +238,7 @@ async function findOrCreateWord(
   const [inserted] = await db
     .insert(schema.words)
     .values({
+      originPhotoId,
       korean: item.korean.trim(),
       koreanKey: key,
       chinese: item.chinese.trim(),
@@ -482,47 +484,56 @@ export const Actions = {
       const blobKey = `photos/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
       const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
       await ctx.blobs.put(blobKey, bytes, { contentType: args.mimeType });
-      const [photo] = await db
-        .insert(schema.photos)
-        .values({ blobKey, width: args.width, height: args.height })
-        .returning();
-      if (!photo) throw new Error("保存照片失败");
-      const now = new Date();
-      let newWordCount = 0;
-      let knownWordCount = 0;
-      const anchorValues: {
-        wordId: number;
-        photoId: number;
-        x: number;
-        y: number;
-        w: number | null;
-        h: number | null;
-        createdAt: Date;
-      }[] = [];
-      for (const it of items) {
-        const { row, isNew } = await findOrCreateWord(ctx, it, existingByKey, now);
-        if (isNew) newWordCount += 1;
-        else knownWordCount += 1;
-        anchorValues.push({
-          wordId: row.id,
+      let photoIdSaved: number | null = null;
+      try {
+        const [photo] = await db
+          .insert(schema.photos)
+          .values({ blobKey, width: args.width, height: args.height })
+          .returning();
+        if (!photo) throw new Error("保存照片失败");
+        photoIdSaved = photo.id;
+        const now = new Date();
+        let newWordCount = 0;
+        let knownWordCount = 0;
+        const anchorValues: {
+          wordId: number;
+          photoId: number;
+          x: number;
+          y: number;
+          w: number | null;
+          h: number | null;
+          createdAt: Date;
+        }[] = [];
+        for (const it of items) {
+          const { row, isNew } = await findOrCreateWord(ctx, it, existingByKey, now, photo.id);
+          if (isNew) newWordCount += 1;
+          else knownWordCount += 1;
+          anchorValues.push({
+            wordId: row.id,
+            photoId: photo.id,
+            x: Math.min(96, Math.max(4, it.x)),
+            y: Math.min(96, Math.max(4, it.y)),
+            w: it.w != null ? Math.min(100, Math.max(5, it.w)) : null,
+            h: it.h != null ? Math.min(100, Math.max(5, it.h)) : null,
+            createdAt: now,
+          });
+        }
+        await db.insert(schema.wordAnchors).values(anchorValues).onConflictDoNothing();
+        ctx.invalidateQueries();
+        return {
+          ok: true,
           photoId: photo.id,
-          x: Math.min(96, Math.max(4, it.x)),
-          y: Math.min(96, Math.max(4, it.y)),
-          w: it.w != null ? Math.min(100, Math.max(5, it.w)) : null,
-          h: it.h != null ? Math.min(100, Math.max(5, it.h)) : null,
-          createdAt: now,
-        });
+          wordCount: items.length,
+          newWordCount,
+          knownWordCount,
+          error: null,
+        };
+      } catch (err) {
+        if (photoIdSaved == null) {
+          await ctx.blobs.delete(blobKey).catch(() => undefined);
+        }
+        throw err;
       }
-      await db.insert(schema.wordAnchors).values(anchorValues).onConflictDoNothing();
-      ctx.invalidateQueries();
-      return {
-        ok: true,
-        photoId: photo.id,
-        wordCount: items.length,
-        newWordCount,
-        knownWordCount,
-        error: null,
-      };
     },
   }),
 
@@ -578,7 +589,7 @@ export const Actions = {
       const existingRows = await db.select().from(schema.words).where(eq(schema.words.koreanKey, key));
       const existingByKey = new Map(existingRows.map((r) => [r.koreanKey, r]));
       const now = new Date();
-      const { row, isNew } = await findOrCreateWord(ctx, item, existingByKey, now);
+      const { row, isNew } = await findOrCreateWord(ctx, item, existingByKey, now, args.photoId);
 
       const cx = Math.min(96, Math.max(4, args.x));
       const cy = Math.min(96, Math.max(4, args.y));
@@ -632,19 +643,39 @@ export const Actions = {
   }),
 
   removeAnchor: defineAction({
-    description: "Removes a word label from one photo without deleting the word from the library.",
+    description:
+      "Removes a word label from one photo; when discardIfNew is true (e.g. rejecting a freshly captured sticker), also removes the word if it was newly created by this photo, has zero reviews, and is not shared with any other photo.",
     request: z.object({
       photoId: z.number().int().positive(),
       wordId: z.number().int().positive(),
+      discardIfNew: z.boolean().optional(),
     }),
-    response: z.object({ ok: z.boolean() }),
+    response: z.object({ ok: z.boolean(), wordDeleted: z.boolean().optional() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await db
         .delete(schema.wordAnchors)
         .where(and(eq(schema.wordAnchors.photoId, args.photoId), eq(schema.wordAnchors.wordId, args.wordId)));
+      let wordDeleted = false;
+      if (args.discardIfNew) {
+        const [word] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
+        if (word && word.originPhotoId === args.photoId && word.reviewCount === 0) {
+          const [other] = await db
+            .select({ id: schema.wordAnchors.id })
+            .from(schema.wordAnchors)
+            .where(eq(schema.wordAnchors.wordId, args.wordId))
+            .limit(1);
+          if (!other) {
+            await db.delete(schema.words).where(eq(schema.words.id, args.wordId));
+            if (word.stickerBlobKey) {
+              await ctx.blobs.delete(word.stickerBlobKey).catch(() => undefined);
+            }
+            wordDeleted = true;
+          }
+        }
+      }
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, wordDeleted };
     },
   }),
 
@@ -773,6 +804,7 @@ export const Actions = {
     request: z.object({
       wordId: z.number().int().positive(),
       grade: z.enum(["forgot", "fuzzy", "known", "easy"]),
+      expectedReviewCount: z.number().int().nonnegative().optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -783,10 +815,17 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [row] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
       if (!row) return { ok: false, nextReviewAt: null, nextIntervals: null };
+      if (args.expectedReviewCount != null && row.reviewCount !== args.expectedReviewCount) {
+        return { ok: false, nextReviewAt: null, nextIntervals: null };
+      }
       const now = Date.now();
       const next = scheduleWord(row, args.grade, now);
       const lastReviewedAt = new Date(now);
-      await db
+      const whereClause =
+        args.expectedReviewCount != null
+          ? and(eq(schema.words.id, args.wordId), eq(schema.words.reviewCount, args.expectedReviewCount))
+          : eq(schema.words.id, args.wordId);
+      const [saved] = await db
         .update(schema.words)
         .set({
           stage: next.stage,
@@ -797,7 +836,9 @@ export const Actions = {
           lastReviewedAt,
           reviewCount: row.reviewCount + 1,
         })
-        .where(eq(schema.words.id, args.wordId));
+        .where(whereClause)
+        .returning({ id: schema.words.id });
+      if (!saved) return { ok: false, nextReviewAt: null, nextIntervals: null };
       const updatedPreview = scheduleAllGrades(
         {
           stability: next.stability,
@@ -935,6 +976,9 @@ export const Actions = {
           error: `词库里已经有「${clash.korean}」（${clash.chinese}），不能改成重复的词`,
         };
       }
+      const [current] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
+      if (!current) return { ok: false, error: "词条已删除" };
+      const identityChanged = current.koreanKey !== key || current.chinese !== args.chinese;
       await db
         .update(schema.words)
         .set({
@@ -947,8 +991,12 @@ export const Actions = {
           collocations: args.collocations,
           exampleKo: args.exampleKo,
           exampleZh: args.exampleZh,
+          ...(identityChanged ? { stickerBlobKey: "" } : {}),
         })
         .where(eq(schema.words.id, args.wordId));
+      if (identityChanged && current.stickerBlobKey) {
+        await ctx.blobs.delete(current.stickerBlobKey).catch(() => undefined);
+      }
       ctx.invalidateQueries();
       return { ok: true, error: null };
     },
@@ -994,16 +1042,24 @@ export const Actions = {
         const stillAnchored = new Set(remaining.map((a) => a.wordId));
         const orphanIds = candidateIds.filter((id) => !stillAnchored.has(id));
         if (orphanIds.length > 0) {
+          // Only delete words that originated from a photo (NULL protects manual & pre-0008 legacy words).
           const orphanWords = await db
-            .select({ stickerBlobKey: schema.words.stickerBlobKey })
+            .select({
+              id: schema.words.id,
+              originPhotoId: schema.words.originPhotoId,
+              stickerBlobKey: schema.words.stickerBlobKey,
+            })
             .from(schema.words)
             .where(inArray(schema.words.id, orphanIds));
-          await db.delete(schema.words).where(inArray(schema.words.id, orphanIds));
-          await Promise.all(
-            orphanWords
-              .filter((w) => Boolean(w.stickerBlobKey))
-              .map((w) => ctx.blobs.delete(w.stickerBlobKey).catch(() => undefined)),
-          );
+          const removable = orphanWords.filter((w) => w.originPhotoId != null);
+          if (removable.length > 0) {
+            await db.delete(schema.words).where(inArray(schema.words.id, removable.map((w) => w.id)));
+            await Promise.all(
+              removable
+                .filter((w) => Boolean(w.stickerBlobKey))
+                .map((w) => ctx.blobs.delete(w.stickerBlobKey).catch(() => undefined)),
+            );
+          }
         }
       }
       await db.delete(schema.photos).where(eq(schema.photos.id, args.photoId));

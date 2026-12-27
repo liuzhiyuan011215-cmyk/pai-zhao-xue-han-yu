@@ -39,7 +39,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const RELEARN_MS = 10 * 60 * 1000;
 
 // Smooth fallback stability for legacy rows created before FSRS migration.
-const LEGACY_STAGE_STABILITY = [0, 1.5, 4, 9, 18, 35];
+const LEGACY_STAGE_STABILITY = [W[0], 1.5, 4, 9, 18, 35];
+
+// The study day starts at 04:00 KST, independently of the host timezone.
+function studyDay(ms: number) {
+  return Math.floor((ms + 5 * 60 * 60 * 1000) / DAY_MS);
+}
 
 const RATING: Record<Grade, 1 | 2 | 3 | 4> = {
   forgot: 1,
@@ -91,7 +96,7 @@ function nextForgetStability(d: number, s: number, r: number): number {
     Math.pow(d, -W[12]) *
     (Math.pow(s + 1, W[13]) - 1) *
     Math.exp(W[14] * (1 - r));
-  return clamp(sf, 0.01, s);
+  return Math.max(0.01, Math.min(sf, s * Math.exp(-W[17] * W[18])));
 }
 
 function stabilityToIntervalDays(s: number): number {
@@ -122,7 +127,7 @@ function seedState(card: FsrsCard): { isNew: boolean; s: number; d: number } {
   if (card.stability > 0 && card.difficulty > 0) {
     return { isNew: false, s: card.stability, d: card.difficulty };
   }
-  if (card.reviewCount > 0 && card.stage > 0) {
+  if (card.reviewCount > 0 || card.stage > 0) {
     const legacyS = LEGACY_STAGE_STABILITY[clamp(card.stage, 0, 5)] ?? 1.5;
     return { isNew: false, s: legacyS, d: 5 };
   }
@@ -141,7 +146,7 @@ function rawSchedule(card: FsrsCard, grade: Grade, now: number): { s: number; d:
   }
 
   const elapsedDays = card.lastReviewedAt
-    ? Math.max(0, (now - card.lastReviewedAt.getTime()) / DAY_MS)
+    ? Math.max(0, studyDay(now) - studyDay(card.lastReviewedAt.getTime()))
     : s;
   const nextD = nextDifficulty(d, g);
 
@@ -157,11 +162,7 @@ function rawSchedule(card: FsrsCard, grade: Grade, now: number): { s: number; d:
   return { s: nextS, d: nextD, days };
 }
 
-/**
- * Schedules all four FSRS ratings together and enforces monotonic intervals
- * (fuzzy <= known < easy when needed) so the four review buttons never show
- * confusing duplicate or inverted days, matching Anki's UX.
- */
+// Keep rounded ties. Spreading short intervals out by force postpones relearning.
 export function scheduleAllGrades(card: FsrsCard, now: number): Record<Grade, FsrsResult> {
   const { isNew } = seedState(card);
   const forgotRaw = rawSchedule(card, "forgot", now);
@@ -169,9 +170,9 @@ export function scheduleAllGrades(card: FsrsCard, now: number): Record<Grade, Fs
   const knownRaw = rawSchedule(card, "known", now);
   const easyRaw = rawSchedule(card, "easy", now);
 
-  const fuzzyDays = Math.max(1, fuzzyRaw.days);
-  const knownDays = clamp(Math.max(knownRaw.days, fuzzyDays + (knownRaw.s > fuzzyRaw.s && knownRaw.days === fuzzyDays ? 1 : 0)), 1, MAX_INTERVAL_DAYS);
-  const easyDays = clamp(Math.max(easyRaw.days, knownDays + 1), 1, MAX_INTERVAL_DAYS);
+  const fuzzyDays = fuzzyRaw.days;
+  const knownDays = Math.max(knownRaw.days, fuzzyDays);
+  const easyDays = Math.max(easyRaw.days, knownDays);
 
   const pack = (
     raw: { s: number; d: number },

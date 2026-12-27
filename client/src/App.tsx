@@ -37,6 +37,7 @@ import {
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { GlassCard } from "./components/liquid-glass/glass-card";
+import { sentenceTokens, sliceToPunctuation, speechChunks, targetTokens } from "./learning";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -72,23 +73,6 @@ function parseCollocations(raw: string): { ko: string; zh: string }[] {
       return { ko: line.slice(0, idx).trim(), zh: line.slice(idx + 1).trim() };
     })
     .filter((item) => item.ko.length > 0);
-}
-
-/**
- * Slices an example sentence from `startIndex` up to and including the next
- * punctuation token (comma / period / question / exclamation), matching the
- * tap-a-word-to-next-punctuation reading habit.
- */
-function sliceToPunctuation(tokens: string[], startIndex: number): { endIndex: number; text: string } {
-  const punct = /[,.;:?!，。；：？！…]["'”’)\]]*$/;
-  let endIndex = tokens.length - 1;
-  for (let i = startIndex; i < tokens.length; i++) {
-    if (punct.test(tokens[i] ?? "")) {
-      endIndex = i;
-      break;
-    }
-  }
-  return { endIndex, text: tokens.slice(startIndex, endIndex + 1).join(" ") };
 }
 
 type PlacedLabel = {
@@ -525,14 +509,15 @@ function fetchSpeechUrl(text: string): Promise<string> {
 // on a word usually plays instantly from cache.
 let prefetchChain: Promise<void> = Promise.resolve();
 function prefetchSpeech(text: string) {
-  const t = text.trim();
-  if (!t || speechUrlCache.has(t) || speechInflight.has(t)) return;
-  prefetchChain = prefetchChain
-    .then(() => fetchSpeechUrl(t))
-    .then(
-      () => undefined,
-      () => undefined,
-    );
+  for (const chunk of speechChunks(text)) {
+    if (!chunk || speechUrlCache.has(chunk) || speechInflight.has(chunk)) continue;
+    prefetchChain = prefetchChain
+      .then(() => fetchSpeechUrl(chunk))
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+  }
 }
 
 let speechAudio: HTMLAudioElement | null = null;
@@ -571,60 +556,74 @@ function speak(text: string, rate: number, activeKey?: string, restartOnTap = fa
   }
 
   const seq = ++speechSeq;
-  if (!speechAudio) {
-    speechAudio = new Audio();
-    speechAudio.onended = () => {
-      if (speechStatus.kind === "playing") setSpeechStatus({ kind: "idle", activeKey: null });
-    };
-  }
+  if (!speechAudio) speechAudio = new Audio();
   const audio = speechAudio;
+  const parts = speechChunks(t);
+  if (parts.length === 0) return;
 
-  const play = (url: string) => {
+  const playUrl = (url: string) => {
     if (audio.src !== url) audio.src = url;
     audio.currentTime = 0;
     audio.playbackRate = rate;
     return audio.play();
   };
 
-  const cached = speechUrlCache.get(t);
-  if (cached) {
-    // Synchronous play inside the tap handler: iOS allows this.
-    setSpeechStatus({ kind: "playing", activeKey: key });
-    play(cached).catch(() => {
-      if (seq === speechSeq) {
-        setSpeechStatus({ kind: "error", activeKey: null, message: "播放失败，再点一次" });
-      }
-    });
-    return;
-  }
-
-  audio.pause();
-  setSpeechStatus({ kind: "loading", activeKey: key });
-  fetchSpeechUrl(t)
-    .then(async (url) => {
+  const playFrom = (index: number) => {
+    const chunk = parts[index];
+    if (!chunk) {
+      if (seq === speechSeq) setSpeechStatus({ kind: "idle", activeKey: null });
+      return;
+    }
+    const nextChunk = parts[index + 1];
+    if (nextChunk) prefetchSpeech(nextChunk);
+    audio.onended = () => {
       if (seq !== speechSeq) return;
-      try {
-        await play(url);
-        if (seq === speechSeq) setSpeechStatus({ kind: "playing", activeKey: key });
-      } catch (err) {
+      if (index + 1 < parts.length) playFrom(index + 1);
+      else setSpeechStatus({ kind: "idle", activeKey: null });
+    };
+
+    const cached = speechUrlCache.get(chunk);
+    if (cached) {
+      // Synchronous play inside the tap handler: iOS allows this.
+      setSpeechStatus({ kind: "playing", activeKey: key });
+      playUrl(cached).catch(() => {
+        if (seq === speechSeq) {
+          setSpeechStatus({ kind: "error", activeKey: null, message: "播放失败，再点一次" });
+        }
+      });
+      return;
+    }
+
+    audio.pause();
+    setSpeechStatus({ kind: "loading", activeKey: key });
+    fetchSpeechUrl(chunk)
+      .then(async (url) => {
         if (seq !== speechSeq) return;
-        // iOS may refuse playback that starts after an async fetch; the
-        // audio is cached now, so the next tap plays synchronously.
-        setSpeechStatus({
-          kind: "error",
-          activeKey: null,
-          message:
-            err instanceof DOMException && err.name === "NotAllowedError"
-              ? "发音已就绪，再戳一下播放"
-              : "播放失败，再点一次",
-        });
-      }
-    })
-    .catch(() => {
-      if (seq === speechSeq) {
-        setSpeechStatus({ kind: "error", activeKey: null, message: "发音合成失败，检查网络后重试" });
-      }
-    });
+        try {
+          await playUrl(url);
+          if (seq === speechSeq) setSpeechStatus({ kind: "playing", activeKey: key });
+        } catch (err) {
+          if (seq !== speechSeq) return;
+          // iOS may refuse playback that starts after an async fetch; the
+          // audio is cached now, so the next tap plays synchronously.
+          setSpeechStatus({
+            kind: "error",
+            activeKey: null,
+            message:
+              err instanceof DOMException && err.name === "NotAllowedError"
+                ? "发音已就绪，再戳一下播放"
+                : "播放失败，再点一次",
+          });
+        }
+      })
+      .catch(() => {
+        if (seq === speechSeq) {
+          setSpeechStatus({ kind: "error", activeKey: null, message: "发音合成失败，检查网络后重试" });
+        }
+      });
+  };
+
+  playFrom(0);
 }
 
 function applySpeechRate(rate: number) {
@@ -855,7 +854,7 @@ function enqueueSticker(word: Word) {
     pumpStickerQueue();
     return;
   }
-  const attemptKey = `${word.id}`;
+  const attemptKey = `${word.id}:${word.korean}:${word.chinese}`;
   if (stickerAttempted.has(attemptKey)) return;
   stickerAttempted.add(attemptKey);
   stickerQueue.push({ word, force: false, doneKey: null });
@@ -893,25 +892,6 @@ function groupWordsByDate(words: Word[]): { key: string; label: string; words: W
     g.words.push(w);
   }
   return groups;
-}
-
-/** Checks whether a Korean sentence token carries the target headword (for warm lyric highlight). */
-function tokenMatchesWord(token: string, targetKorean: string): boolean {
-  const clean = token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-  if (!clean || !targetKorean.trim()) return false;
-  const parts = targetKorean
-    .trim()
-    .split(/\s+/)
-    .map((p) => p.replace(/[^\p{L}\p{N}]/gu, ""))
-    .filter(Boolean);
-  for (const p of parts) {
-    if (p.length >= 2) {
-      if (clean.includes(p)) return true;
-    } else if (clean === p || (clean.startsWith(p) && /^[은는이가을를에의도로과와도만]?$/.test(clean.slice(1)))) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function nextReviewLabel(word: Word): string {
@@ -969,8 +949,12 @@ function ShadowingBar({
   const mediaRef = useRef<{ recorder: MediaRecorder; stream: MediaStream } | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const timerRef = useRef<number | undefined>(undefined);
+  const openingRef = useRef(false);
+  const sessionRef = useRef(0);
 
   const cleanupRecording = () => {
+    sessionRef.current += 1;
+    openingRef.current = false;
     window.clearInterval(timerRef.current);
     if (mediaRef.current) {
       mediaRef.current.stream.getTracks().forEach((t) => t.stop());
@@ -1015,6 +999,9 @@ function ShadowingBar({
   };
 
   const startRec = async () => {
+    if (openingRef.current || recording) return;
+    openingRef.current = true;
+    const mySession = ++sessionRef.current;
     stopSpeech();
     if (audioRef.current) {
       audioRef.current.pause();
@@ -1023,6 +1010,11 @@ function ShadowingBar({
     setRecError("");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Release the mic stream immediately if the user navigated away while awaiting permission.
+      if (mySession !== sessionRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const chunks: BlobPart[] = [];
       const recorder = new MediaRecorder(stream);
       recorder.ondataavailable = (e) => {
@@ -1030,8 +1022,8 @@ function ShadowingBar({
       };
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        mediaRef.current = null;
-        if (chunks.length > 0) {
+        if (mediaRef.current?.recorder === recorder) mediaRef.current = null;
+        if (mySession === sessionRef.current && chunks.length > 0) {
           const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
           setRecUrl(URL.createObjectURL(blob));
         }
@@ -1047,7 +1039,9 @@ function ShadowingBar({
         if (elapsed >= 15) stopRec();
       }, 250);
     } catch {
-      setRecError("无法打开麦克风，检查权限后再试");
+      if (mySession === sessionRef.current) setRecError("无法打开麦克风，检查权限后再试");
+    } finally {
+      if (mySession === sessionRef.current) openingRef.current = false;
     }
   };
 
@@ -1142,7 +1136,8 @@ function ExampleSentence({
 }) {
   const speech = useSpeechStatus();
   if (!ko) return null;
-  const tokens = ko.split(/\s+/).filter(Boolean);
+  const tokens = sentenceTokens(ko);
+  const targets = targetTokens(tokens, highlightWord ?? "");
   const fullKey = `full:${ko}`;
   const isFullPlaying = speech.kind === "playing" && speech.activeKey === fullKey;
 
@@ -1162,7 +1157,7 @@ function ExampleSentence({
         <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5" lang="ko">
           {tokens.map((tok, i) => {
             const playing = activeRange != null && i >= activeRange[0] && i <= activeRange[1];
-            const isTarget = highlightWord ? tokenMatchesWord(tok, highlightWord) : false;
+            const isTarget = targets.has(i);
             return (
               <button
                 key={`${i}-${tok}`}
@@ -1562,6 +1557,9 @@ function WordSheet({
     if (word.exampleKo) prefetchSpeech(word.exampleKo);
   }, [word.korean, word.exampleKo]);
 
+  // Stop any playing word/example audio when switching cards or closing the sheet.
+  useEffect(() => () => stopSpeech(), [word.id]);
+
   const pokeHero = () => {
     setPokeTick((n) => n + 1);
     hapticTap();
@@ -1589,9 +1587,9 @@ function WordSheet({
     onError: () => setFormError("删除失败，请重试"),
   });
   const unpin = useMutation({
-    mutationFn: () => {
+    mutationFn: (discardIfNew: boolean) => {
       if (photoContextId == null) throw new Error("缺少照片信息");
-      return api.removeAnchor({ photoId: photoContextId, wordId: word.id });
+      return api.removeAnchor({ photoId: photoContextId, wordId: word.id, discardIfNew });
     },
     onSuccess: () => {
       invalidate();
@@ -1701,7 +1699,7 @@ function WordSheet({
                     disabled={unpin.isPending}
                     onClick={() => {
                       setMenuOpen(false);
-                      unpin.mutate();
+                      unpin.mutate(false);
                     }}
                     className="flex min-h-0 w-full items-center gap-2 rounded-[12px] px-3 py-2 text-sm text-[var(--dim)] active:bg-[var(--fill)]"
                   >
@@ -1854,7 +1852,7 @@ function WordSheet({
                     <Press
                       ariaLabel="不要这张贴纸"
                       disabled={unpin.isPending}
-                      onClick={() => unpin.mutate()}
+                      onClick={() => unpin.mutate(true)}
                       className="flex h-16 w-16 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--dim)] shadow-md"
                     >
                       <X size={26} strokeWidth={2.2} />
@@ -2353,7 +2351,7 @@ function PhotoView({
 function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) => void }) {
   const queryClient = useQueryClient();
   const queue = useQuery({ queryKey: ["reviewQueue"], queryFn: () => api.reviewQueue({}) });
-  const [session, setSession] = useState<Word[] | null>(null);
+  const [session, setSession] = useState<(Word & { practice?: boolean })[] | null>(null);
   const [index, setIndex] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [showHint, setShowHint] = useState(false);
@@ -2362,35 +2360,51 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
   const [doneCount, setDoneCount] = useState(0);
   const [error, setError] = useState("");
 
+  const advanceReview = (nextNotice = "") => {
+    stopSpeech();
+    setError("");
+    setDoneCount((c) => c + 1);
+    setRevealed(false);
+    setShowHint(false);
+    setRequeueNotice(nextNotice);
+    setIndex((i) => i + 1);
+  };
+
   const grade = useMutation({
     mutationFn: async (g: "forgot" | "fuzzy" | "known" | "easy") => {
       const current = session?.[index];
       if (!current) throw new Error("没有正在复习的词");
-      const res = await api.gradeWord({ wordId: current.id, grade: g });
+      // Tail re-practice after "忘了" does not re-score FSRS or inflate reviewCount.
+      if (current.practice) return { res: { ok: true, nextReviewAt: null, nextIntervals: null }, grade: g, word: current };
+      const res = await api.gradeWord({
+        wordId: current.id,
+        grade: g,
+        expectedReviewCount: current.reviewCount,
+      });
       return { res, grade: g, word: current };
     },
     onSuccess: ({ res, grade: g, word }) => {
-      setError("");
-      setDoneCount((c) => c + 1);
-      setRevealed(false);
-      setShowHint(false);
+      if (!res.ok) {
+        setError("这个词已在别处评过分，已刷新");
+        queryClient.invalidateQueries({ queryKey: ["reviewQueue"] });
+        advanceReview();
+        return;
+      }
+      let nextNotice = "";
       if (g === "forgot") {
         const seen = requeuedCounts[word.id] ?? 0;
         if (seen < 2) {
-          const refreshed = res.nextIntervals
-            ? { ...word, nextIntervals: res.nextIntervals }
-            : word;
+          const refreshed = {
+            ...(res.nextIntervals ? { ...word, nextIntervals: res.nextIntervals } : word),
+            practice: true,
+          };
           setRequeuedCounts((prev) => ({ ...prev, [word.id]: seen + 1 }));
           setSession((prev) => (prev ? [...prev, refreshed] : prev));
-          setRequeueNotice(`「${word.korean}」已排到本轮末尾再记一次`);
-        } else {
-          setRequeueNotice("");
+          nextNotice = `「${word.korean}」已排到本轮末尾巩固一次（不重复计分）`;
         }
-      } else {
-        setRequeueNotice("");
       }
-      setIndex((i) => i + 1);
-      queryClient.invalidateQueries({ queryKey: ["home"] });
+      advanceReview(nextNotice);
+      if (!word.practice) queryClient.invalidateQueries({ queryKey: ["home"] });
     },
     onError: () => setError("保存失败，再点一次"),
   });
@@ -2592,41 +2606,64 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
             )}
           </div>
           {error && <p role="alert" className="mt-3 text-center text-sm text-[var(--danger)]">{error}</p>}
-          <div className="mt-4 grid grid-cols-4 gap-2">
-            <Press
-              disabled={grade.isPending}
-              onClick={() => grade.mutate("forgot")}
-              className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--danger)]"
-            >
-              <span className="text-[15px] font-semibold leading-tight">忘了</span>
-              <span className="mt-0.5 text-[11px] opacity-80">{current.nextIntervals.forgot}</span>
-            </Press>
-            <Press
-              disabled={grade.isPending}
-              onClick={() => grade.mutate("fuzzy")}
-              className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--text)]"
-            >
-              <span className="text-[15px] font-medium leading-tight">模糊</span>
-              <span className="mt-0.5 text-[11px] text-[var(--dim)]">{current.nextIntervals.fuzzy}</span>
-            </Press>
-            <Press
-              disabled={grade.isPending}
-              onClick={() => grade.mutate("known")}
-              className="glass-tinted flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--accent)] text-white"
-            >
-              <span className="text-[15px] font-semibold leading-tight">认识</span>
-              <span className="mt-0.5 text-[11px] opacity-90">{current.nextIntervals.known}</span>
-            </Press>
-            <Press
-              disabled={grade.isPending}
-              onClick={() => grade.mutate("easy")}
-              className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--accent)]"
-            >
-              <span className="text-[15px] font-medium leading-tight">简单</span>
-              <span className="mt-0.5 text-[11px] opacity-80">{current.nextIntervals.easy}</span>
-            </Press>
+          <div className="review-grades mt-4">
+            {current.practice ? (
+              <div className="grid grid-cols-2 gap-2.5">
+                <Press
+                  disabled={grade.isPending}
+                  onClick={() => grade.mutate("forgot")}
+                  className="glass-plain flex h-12 items-center justify-center rounded-[20px] bg-[var(--surface)] text-[15px] font-semibold text-[var(--danger)]"
+                >
+                  还是忘了，再练一次
+                </Press>
+                <Press
+                  disabled={grade.isPending}
+                  onClick={() => grade.mutate("known")}
+                  className="glass-tinted flex h-12 items-center justify-center rounded-[20px] bg-[var(--accent)] text-[15px] font-semibold text-white"
+                >
+                  记住了，下一个
+                </Press>
+              </div>
+            ) : (
+              <div className="grid grid-cols-4 gap-2">
+                <Press
+                  disabled={grade.isPending}
+                  onClick={() => grade.mutate("forgot")}
+                  className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--danger)]"
+                >
+                  <span className="text-[15px] font-semibold leading-tight">忘了</span>
+                  <span className="mt-0.5 text-[11px] opacity-80">{current.nextIntervals.forgot}</span>
+                </Press>
+                <Press
+                  disabled={grade.isPending}
+                  onClick={() => grade.mutate("fuzzy")}
+                  className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--text)]"
+                >
+                  <span className="text-[15px] font-medium leading-tight">模糊</span>
+                  <span className="mt-0.5 text-[11px] text-[var(--dim)]">{current.nextIntervals.fuzzy}</span>
+                </Press>
+                <Press
+                  disabled={grade.isPending}
+                  onClick={() => grade.mutate("known")}
+                  className="glass-tinted flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--accent)] text-white"
+                >
+                  <span className="text-[15px] font-semibold leading-tight">认识</span>
+                  <span className="mt-0.5 text-[11px] opacity-90">{current.nextIntervals.known}</span>
+                </Press>
+                <Press
+                  disabled={grade.isPending}
+                  onClick={() => grade.mutate("easy")}
+                  className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--accent)]"
+                >
+                  <span className="text-[15px] font-medium leading-tight">简单</span>
+                  <span className="mt-0.5 text-[11px] opacity-80">{current.nextIntervals.easy}</span>
+                </Press>
+              </div>
+            )}
           </div>
-          <p className="mt-2.5 text-center text-xs text-[var(--dim)]">Anki FSRS-5 动态排期 · 目标记住率 90%</p>
+          <p className="mt-2 text-center text-xs text-[var(--dim)]">
+            {current.practice ? "本轮巩固练习（正式复习已排在 10 分钟后）" : "Anki FSRS-5 动态排期 · 目标记住率 90%"}
+          </p>
         </>
       )}
     </div>
@@ -3018,9 +3055,10 @@ export function App() {
   const revealWord = revealSnapshot
     ? (recentWords.find((w) => w.id === revealSnapshot.id) ?? revealSnapshot)
     : null;
-  const advanceReveal = () => {
+  const advanceReveal = (wordId: number) => {
     setRevealQueue((q) => {
-      if (!q || q.index + 1 >= q.words.length) return null;
+      if (!q || q.words[q.index]?.id !== wordId) return q;
+      if (q.index + 1 >= q.words.length) return null;
       return { ...q, index: q.index + 1 };
     });
   };
@@ -3326,8 +3364,8 @@ export function App() {
           photoContextId={revealQueue.photoId}
           revealMode
           revealPosition={{ current: revealQueue.index + 1, total: revealQueue.words.length }}
-          onKeepReveal={advanceReveal}
-          onDiscardReveal={advanceReveal}
+          onKeepReveal={() => advanceReveal(revealWord.id)}
+          onDiscardReveal={() => advanceReveal(revealWord.id)}
           onOpenOriginalPhoto={() => {
             const targetId = revealQueue.photoId;
             setRevealQueue(null);

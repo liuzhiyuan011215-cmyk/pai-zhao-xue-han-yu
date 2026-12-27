@@ -3,14 +3,10 @@
 // Muse's image-edit model cannot emit transparency, so the cutout prompt
 // places the single object (with a thin white sticker outline) on a flat
 // solid magenta backdrop. This module keys that backdrop out to real alpha:
-// flood-fill from the borders over backdrop-colored pixels, plus seed from
-// any pixel that matches the backdrop color almost exactly anywhere in the
-// frame — that keys out backdrop pockets enclosed by the object (e.g. the
-// hole inside a mug handle, which border flood-fill can never reach and
-// which otherwise survives as a magenta blob), while pink parts of the
-// object that differ from the flat backdrop color survive. Then feather +
-// despill the 3px edge band, trim to the object's bounding box, encode PNG.
-//
+// flood-fill the borders first. Check each enclosed candidate as a whole,
+// so a single near-magenta highlight cannot flood a larger pink object.
+// The second attempt can use a green screen instead.
+
 // Pure functions over RGBA buffers; imported only by the privileged handler
 // (node:zlib), never by action-reachable code.
 
@@ -55,15 +51,11 @@ export function isMagentaBackdrop(bg: { r: number; g: number; b: number }): bool
   return bg.r > 165 && bg.g < 115 && bg.b > 105 && bg.r - bg.g > 85 && bg.b - bg.g > 55;
 }
 
-/**
- * Key the magenta backdrop out to transparency. Returns the trimmed sticker,
- * or null when the backdrop is not magenta / the flood coverage looks wrong
- * (object missing, or the whole frame is backdrop).
- */
-export function keyOutBackdrop(img: RgbaImage): RgbaImage | null {
+export function keyOutBackdrop(img: RgbaImage, screen: "magenta" | "green" = "magenta"): RgbaImage | null {
   const { width: w, height: h, data } = img;
   const bg = sampleBackdrop(img);
-  if (!isMagentaBackdrop(bg)) return null;
+  const green = screen === "green";
+  if (green ? bg.g < 160 || bg.g - Math.max(bg.r, bg.b) < 85 : !isMagentaBackdrop(bg)) return null;
 
   const dist2 = (i: number): number => {
     const dr = (data[i] ?? 0) - bg.r;
@@ -95,29 +87,47 @@ export function keyOutBackdrop(img: RgbaImage): RgbaImage | null {
     seed(0, y);
     seed(w - 1, y);
   }
-  // Enclosed backdrop pockets (mug-handle holes, kettle-handle loops, …):
-  // the prompt reserves flat magenta for the backdrop alone, so a pixel
-  // matching it almost exactly is backdrop wherever it sits. Seed those
-  // with a tight threshold, then let the normal flood expand through the
-  // pocket's anti-aliased rim; genuinely pink object parts sit far from
-  // the backdrop color and are never seeded.
-  const POCKET_SEED_DIST2 = 42 * 42;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      seed(x, y, POCKET_SEED_DIST2);
+  const drain = () => {
+    while (qHead < qTail) {
+      const p = queue[qHead++]!;
+      const x = p % w;
+      if (x > 0) seed(x - 1, Math.floor(p / w));
+      if (x < w - 1) seed(x + 1, Math.floor(p / w));
+      if (p >= w) seed(x, Math.floor(p / w) - 1);
+      if (p < w * (h - 1)) seed(x, Math.floor(p / w) + 1);
+    }
+  };
+  drain();
+  let floodCount = qTail;
+  for (let p = 0; p < w * h; p++) {
+    if (flood[p] || dist2(p * 4) >= FLOOD_DIST2) continue;
+    const start = qTail;
+    seed(p % w, Math.floor(p / w));
+    drain();
+    let exact = 0, flat = 0, rim = 0, white = 0;
+    for (let i = start; i < qTail; i++) {
+      const pos = queue[i]!;
+      const j = pos * 4;
+      if (dist2(j) < 12 * 12) exact++;
+      // Allow a uniform desaturation of the backdrop inside small holes.
+      const dr = data[j]! - bg.r;
+      const dg = data[j + 1]! - bg.g;
+      const db = data[j + 2]! - bg.b;
+      if (green ? Math.abs(dg) < 9 && Math.abs(dr - db) < 9 : Math.abs(dr) < 9 && Math.abs(db) < 9) flat++;
+      for (const n of [pos - 1, pos + 1, pos - w, pos + w]) {
+        if (flood[n] === 1) continue;
+        rim++;
+        if (Math.min(data[4*n]!, data[4*n+1]!, data[4*n+2]!) > 200) white++;
+      }
+    }
+    const size = qTail - start;
+    if (exact >= size * 0.55 || flat >= size * 0.9 || (white > rim * 0.65 && exact > 0)) {
+      floodCount += size;
+    } else {
+      for (let i = start; i < qTail; i++) flood[queue[i]!] = 2;
     }
   }
-  let floodCount = 0;
-  while (qHead < qTail) {
-    const p = queue[qHead++] ?? 0;
-    floodCount++;
-    const x = p % w;
-    const y = Math.floor(p / w);
-    if (x > 0) seed(x - 1, y);
-    if (x < w - 1) seed(x + 1, y);
-    if (y > 0) seed(x, y - 1);
-    if (y < h - 1) seed(x, y + 1);
-  }
+  for (let p = 0; p < flood.length; p++) if (flood[p] === 2) flood[p] = 0;
   const floodFraction = floodCount / (w * h);
   if (floodFraction < 0.03 || floodFraction > 0.97) return null;
 
@@ -174,15 +184,18 @@ export function keyOutBackdrop(img: RgbaImage): RgbaImage | null {
     const unblend = (c: number, bgc: number) =>
       Math.max(0, Math.min(255, Math.round((c - (1 - a) * bgc) / a)));
     let r = unblend(data[i] ?? 0, bg.r);
-    const g = unblend(data[i + 1] ?? 0, bg.g);
+    let g = unblend(data[i + 1] ?? 0, bg.g);
     let b = unblend(data[i + 2] ?? 0, bg.b);
     // Extra despill: any remaining magenta cast (r and b both far above g)
     // in the edge band is backdrop bleed, not object color.
-    const excess = Math.min(r, b) - g;
+    const excess = green ? g - Math.max(r, b) : Math.min(r, b) - g;
     if (excess > 14) {
       const cut = Math.round((excess - 14) * 0.65);
-      r = Math.max(0, r - cut);
-      b = Math.max(0, b - cut);
+      if (green) g = Math.max(0, g - cut);
+      else {
+        r = Math.max(0, r - cut);
+        b = Math.max(0, b - cut);
+      }
     }
     out[i] = r;
     out[i + 1] = g;

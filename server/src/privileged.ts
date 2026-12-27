@@ -24,10 +24,8 @@ export const privilegedContracts = definePrivilegedContracts({
   // CapWords-style die-cut stickers: Muse's own image-edit model (the
   // bundled /opt/hatch/bin/media-generation CLI, same backend as the
   // image_gen tool) extracts the single named object from the user's photo
-  // onto a flat magenta backdrop with a thin white sticker outline;
-  // sticker-image.ts then keys the backdrop out to a transparent PNG. The
-  // action caches the PNG in ctx.blobs on the word row, so each word is
-  // cut out once, ever.
+  // onto a flat magenta or green backdrop with a white outline.
+  // sticker-image.ts keys it to alpha, then the action caches the PNG.
   cutOutSticker: {
     request: z.object({
       photoBase64: z.string().min(100).max(12_000_000),
@@ -45,35 +43,10 @@ export const privilegedContracts = definePrivilegedContracts({
 async function synthesize(text: string): Promise<string> {
   const outputPath = join(tmpdir(), `pai-zhao-tts-${randomUUID()}.mp3`);
   try {
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(
-        "/opt/hatch/bin/tts",
-        [
-          "speak",
-          "--language",
-          "ko",
-          "--voice",
-          KOREAN_VOICE,
-          "--format",
-          "mp3",
-          "--output",
-          outputPath,
-          "--text-stdin",
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      let stderr = "";
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString();
-      });
-      child.stdout.on("data", () => undefined);
-      child.on("error", reject);
-      child.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`tts exited ${code}: ${stderr.slice(0, 200)}`));
-      });
-      child.stdin.end(text);
-    });
+    await run("/opt/hatch/bin/tts", [
+      "speak", "--language", "ko", "--voice", KOREAN_VOICE, "--format", "mp3",
+      "--output", outputPath, "--text-stdin",
+    ], 50_000, text);
     const bytes = await readFile(outputPath);
     if (bytes.length === 0) throw new Error("tts produced an empty file");
     return bytes.toString("base64");
@@ -82,20 +55,25 @@ async function synthesize(text: string): Promise<string> {
   }
 }
 
-function run(command: string, args: string[], timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
+function run(command: string, args: string[], timeoutMs: number, input = ""): Promise<{ stdout: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    if (timeoutMs <= 0) return reject(new Error("Media deadline exceeded"));
+    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGKILL");
-      reject(new Error(`${command} timed out`));
+      // Wait for close before finally removes files still in use.
     }, timeoutMs);
+    child.stdin.on("error", () => { /* A failed process can close stdin early. */ });
+    child.stdin.end(input);
     child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+      stdout = (stdout + chunk.toString()).slice(-65_536);
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
+      stderr = (stderr + chunk.toString()).slice(-1024);
     });
     child.on("error", (err) => {
       clearTimeout(timer);
@@ -103,34 +81,32 @@ function run(command: string, args: string[], timeoutMs: number): Promise<{ stdo
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve({ stdout, stderr });
+      if (timedOut) reject(new Error(`${command} timed out`));
+      else if (code === 0) resolve({ stdout });
       else reject(new Error(`${command} exited ${code}: ${stderr.slice(0, 200)}`));
     });
   });
 }
 
-function cutoutPrompt(korean: string, chinese: string, x: number, y: number, retry: boolean): string {
+function cutoutPrompt(korean: string, chinese: string, x: number, y: number, green: boolean): string {
+  const screen = green ? "green #00FF00" : "magenta #FF00FF";
   return [
     `Extract ONLY the ${chinese} (${korean}) located around ${Math.round(x)}% from the left and ${Math.round(y)}% from the top of this photo, as a die-cut sticker.`,
     "Keep that exact object: same shape, angle, colors, materials and details as in the photo. Remove every other object and the entire background.",
-    "Place the object centered, filling most of the frame, on a completely flat solid pure magenta background (hex #FF00FF): no gradient, no shadow, no floor, no text, no watermark.",
-    "Add a thin clean white sticker outline around the object's silhouette, separating it from the magenta background.",
-    retry
-      ? "Important: every pixel outside the white outline must be the same flat solid magenta color, with nothing else in the image."
-      : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+    `Place it centered on completely flat solid ${screen}. No gradient, shadow, floor, text or watermark.`,
+    `Use exactly the same ${screen} inside all holes, including handles and loops. Add a thin white outline along BOTH outer and inner edges.`,
+  ].join(" ");
 }
 
 /** Decode a webp/png/jpeg file to raw RGBA via GraphicsMagick, ffmpeg fallback. */
-async function decodeToRgba(imagePath: string, workDir: string): Promise<RgbaImage> {
+async function decodeToRgba(imagePath: string, workDir: string, deadline: number): Promise<RgbaImage> {
+  const budget = (ms: number) => Math.min(ms, deadline - Date.now());
   const rawPath = join(workDir, "decoded.rgba");
   try {
-    const { stdout } = await run("gm", ["identify", "-format", "%w %h", imagePath], 30_000);
+    const { stdout } = await run("gm", ["identify", "-format", "%w %h", imagePath], budget(30_000));
     const [w = 0, h = 0] = stdout.trim().split(/\s+/).map(Number);
     if (!w || !h) throw new Error("gm identify gave no size");
-    await run("gm", ["convert", imagePath, "-depth", "8", `rgba:${rawPath}`], 60_000);
+    await run("gm", ["convert", imagePath, "-depth", "8", `rgba:${rawPath}`], budget(60_000));
     const data = await readFile(rawPath);
     if (data.length < w * h * 4) throw new Error("gm rgba output truncated");
     return { width: w, height: h, data: new Uint8Array(data.subarray(0, w * h * 4)) };
@@ -139,14 +115,14 @@ async function decodeToRgba(imagePath: string, workDir: string): Promise<RgbaIma
     const { stdout } = await run(
       "ffprobe",
       ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", imagePath],
-      30_000,
+      budget(30_000),
     );
     const [w = 0, h = 0] = stdout.trim().split(",").map(Number);
     if (!w || !h) throw new Error("ffprobe gave no size");
     await run(
       "ffmpeg",
       ["-v", "error", "-y", "-i", imagePath, "-f", "rawvideo", "-pix_fmt", "rgba", rawPath],
-      60_000,
+      budget(60_000),
     );
     const data = await readFile(rawPath);
     if (data.length < w * h * 4) throw new Error("ffmpeg rgba output truncated");
@@ -169,8 +145,13 @@ async function cutOutSticker(args: {
 
     // One retry when the model ignores the magenta backdrop or the keying
     // coverage looks wrong; a clean cutout usually lands in ~6s.
+    const deadline = Date.now() + 225_000;
+    const preferGreen = /粉色|粉红|玫红|紫色|品红|분홍|핑크|보라|자주색/.test(args.chinese + args.korean);
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining < 15_000) break;
+      const green = attempt === 0 ? preferGreen : !preferGreen;
       try {
         const { stdout } = await run(
           "/opt/hatch/bin/media-generation",
@@ -183,10 +164,10 @@ async function cutOutSticker(args: {
             "--size",
             "1024x1024",
             "--timeout-secs",
-            "90",
-            cutoutPrompt(args.korean, args.chinese, args.x, args.y, attempt > 0),
+            String(Math.min(90, Math.floor(remaining / 1000) - 10)),
+            cutoutPrompt(args.korean, args.chinese, args.x, args.y, green),
           ],
-          120_000,
+          Math.min(110_000, remaining - 5_000),
         );
         const jsonLine = stdout
           .trim()
@@ -196,11 +177,12 @@ async function cutOutSticker(args: {
         const parsed = jsonLine ? (JSON.parse(jsonLine) as { media_paths?: string[] }) : null;
         const cutoutPath = parsed?.media_paths?.[0];
         if (!cutoutPath) throw new Error("media-generation returned no image");
-        const rgba = await decodeToRgba(cutoutPath, workDir);
-        const sticker = keyOutBackdrop(rgba);
+        const rgba = await decodeToRgba(cutoutPath, workDir, deadline);
+        const sticker = keyOutBackdrop(rgba, green ? "green" : "magenta");
         if (!sticker) throw new Error("backdrop keying failed");
         return Buffer.from(encodePng(sticker)).toString("base64");
       } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") throw err;
         lastError = err instanceof Error ? err : new Error(String(err));
       }
     }

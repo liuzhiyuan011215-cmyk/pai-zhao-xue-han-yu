@@ -262,3 +262,11 @@
 @media (prefers-reduced-motion: reduce) {
   .pulse-dot { animation: none; }
 }
+
+.review-grades {
+  position: sticky;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 4.5rem);
+  z-index: 10;
+  padding-block: 0.5rem;
+  background: var(--bg);
+}
