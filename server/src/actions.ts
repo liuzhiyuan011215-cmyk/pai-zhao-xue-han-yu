@@ -22,6 +22,8 @@ const wordOut = z.object({
   exampleZh: z.string(),
   x: z.number().nullable(),
   y: z.number().nullable(),
+  w: z.number().nullable(),
+  h: z.number().nullable(),
   stage: z.number(),
   due: z.boolean(),
   nextReviewAt: z.string(),
@@ -103,6 +105,8 @@ function toWordOut(
     exampleZh: row.exampleZh,
     x: anchor?.x ?? null,
     y: anchor?.y ?? null,
+    w: anchor?.w ?? null,
+    h: anchor?.h ?? null,
     stage: row.stage,
     due: row.nextReviewAt.getTime() <= now,
     nextReviewAt: row.nextReviewAt.toISOString(),
@@ -184,6 +188,8 @@ const wordFieldsSchema = z.object({
 const identifiedItem = wordFieldsSchema.extend({
   x: z.number().min(0).max(100),
   y: z.number().min(0).max(100),
+  w: z.number().min(5).max(100).optional(),
+  h: z.number().min(5).max(100).optional(),
 });
 
 const WORD_FIELD_PROMPT = [
@@ -240,7 +246,8 @@ async function findOrCreateWord(
 
 export const Actions = {
   getHome: defineAction({
-    description: "Returns photo list (newest first) plus word totals and due-review count for the home screen.",
+    description:
+      "Returns recent sticker words, photo list (newest first), word totals, and due-review count for the home screen.",
     request: z.object({}),
     response: z.object({
       photos: z.array(
@@ -253,6 +260,8 @@ export const Actions = {
           createdAt: z.string(),
         }),
       ),
+      recentWords: z.array(wordOut),
+      duePreview: z.array(wordOut),
       totalWords: z.number(),
       dueCount: z.number(),
       masteredCount: z.number(),
@@ -260,7 +269,7 @@ export const Actions = {
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const now = Date.now();
-      const [photoRows, anchorCounts, [stats]] = await Promise.all([
+      const [photoRows, anchorCounts, [stats], recentRows, dueRows] = await Promise.all([
         db.select().from(schema.photos).orderBy(desc(schema.photos.id)),
         db
           .select({
@@ -276,6 +285,13 @@ export const Actions = {
             masteredCount: sql<number>`COALESCE(SUM(CASE WHEN ${schema.words.stage} >= ${MASTERED_STAGE} THEN 1 ELSE 0 END), 0)`,
           })
           .from(schema.words),
+        db.select().from(schema.words).orderBy(desc(schema.words.id)).limit(24),
+        db
+          .select()
+          .from(schema.words)
+          .where(lte(schema.words.nextReviewAt, new Date(now)))
+          .orderBy(asc(schema.words.nextReviewAt))
+          .limit(4),
       ]);
       const countByPhoto = new Map(anchorCounts.map((r) => [r.photoId, Number(r.wordCount)]));
       const photos = await Promise.all(
@@ -288,8 +304,12 @@ export const Actions = {
           createdAt: p.createdAt.toISOString(),
         })),
       );
+      const previewIds = [...new Set([...recentRows.map((r) => r.id), ...dueRows.map((r) => r.id)])];
+      const anchors = await anchorContext(ctx, previewIds);
       return {
         photos,
+        recentWords: recentRows.map((r) => wordOutWithAnchor(r, anchors, now)),
+        duePreview: dueRows.map((r) => wordOutWithAnchor(r, anchors, now)),
         totalWords: Number(stats?.totalWords ?? 0),
         dueCount: Number(stats?.dueCount ?? 0),
         masteredCount: Number(stats?.masteredCount ?? 0),
@@ -401,6 +421,7 @@ export const Actions = {
             "这是一张学习者随手拍的生活照片。识别照片中清晰可见的实物，挑最值得学韩语的 4-8 个（优先日常用品、食物、场所设施；不要识别人脸和人物，不要识别纯背景如天空地面）。",
             WORD_FIELD_PROMPT,
             "- x / y：实物中心在照片中的位置（百分比 0-100，x 从左、y 从上）。",
+            "- w / h：实物大致占照片宽高的百分比（5-100），用来把它精准裁成单物贴纸卡。",
             "如果照片里有韩语招牌、菜单、包装文字，把上面的词也作为条目识别出来，位置标在文字处。",
             knownList.length > 0
               ? `学习者的词库里已经有这些词：${knownList.join("、")}。优先挑照片里没学过的新物品；已学过的物品只有在画面里新物品不足、或它是画面主体时才选，不要为了凑数把学过的词再选一遍。`
@@ -442,8 +463,15 @@ export const Actions = {
       const now = new Date();
       let newWordCount = 0;
       let knownWordCount = 0;
-      const anchorValues: { wordId: number; photoId: number; x: number; y: number; createdAt: Date }[] =
-        [];
+      const anchorValues: {
+        wordId: number;
+        photoId: number;
+        x: number;
+        y: number;
+        w: number | null;
+        h: number | null;
+        createdAt: Date;
+      }[] = [];
       for (const it of items) {
         const { row, isNew } = await findOrCreateWord(ctx, it, existingByKey, now);
         if (isNew) newWordCount += 1;
@@ -453,6 +481,8 @@ export const Actions = {
           photoId: photo.id,
           x: Math.min(96, Math.max(4, it.x)),
           y: Math.min(96, Math.max(4, it.y)),
+          w: it.w != null ? Math.min(100, Math.max(5, it.w)) : null,
+          h: it.h != null ? Math.min(100, Math.max(5, it.h)) : null,
           createdAt: now,
         });
       }
@@ -494,15 +524,19 @@ export const Actions = {
       const [photo] = await db.select().from(schema.photos).where(eq(schema.photos.id, args.photoId));
       if (!photo) return fail("照片不存在");
 
-      let item: z.infer<typeof wordFieldsSchema>;
+      let item: z.infer<typeof wordFieldsSchema> & { w?: number; h?: number };
       try {
         item = await ctx.inference.complete(
           [
             `照片上画了一个醒目的蓝色准星圆圈（大约在左起 ${Math.round(args.x)}%、上起 ${Math.round(args.y)}% 的位置）。请只识别圆圈中心指着的那个实物（或圆圈处的韩语文字），不要识别周围其他物体。`,
             WORD_FIELD_PROMPT,
+            "- w / h：该实物大致占照片宽高的百分比（5-100）。",
           ].join("\n"),
           {
-            schema: wordFieldsSchema,
+            schema: wordFieldsSchema.extend({
+              w: z.number().min(5).max(100).optional(),
+              h: z.number().min(5).max(100).optional(),
+            }),
             images: [{ dataBase64: args.dataBase64, mimeType: args.mimeType }],
             timeout_secs: 90,
           },
@@ -521,6 +555,8 @@ export const Actions = {
 
       const cx = Math.min(96, Math.max(4, args.x));
       const cy = Math.min(96, Math.max(4, args.y));
+      const cw = item.w != null ? Math.min(100, Math.max(5, item.w)) : null;
+      const ch = item.h != null ? Math.min(100, Math.max(5, item.h)) : null;
       const [existingAnchor] = await db
         .select()
         .from(schema.wordAnchors)
@@ -530,14 +566,14 @@ export const Actions = {
       if (existingAnchor) {
         const [updated] = await db
           .update(schema.wordAnchors)
-          .set({ x: cx, y: cy })
+          .set({ x: cx, y: cy, w: cw, h: ch })
           .where(eq(schema.wordAnchors.id, existingAnchor.id))
           .returning();
-        anchor = updated ?? { ...existingAnchor, x: cx, y: cy };
+        anchor = updated ?? { ...existingAnchor, x: cx, y: cy, w: cw, h: ch };
       } else {
         const [inserted] = await db
           .insert(schema.wordAnchors)
-          .values({ wordId: row.id, photoId: args.photoId, x: cx, y: cy, createdAt: now })
+          .values({ wordId: row.id, photoId: args.photoId, x: cx, y: cy, w: cw, h: ch, createdAt: now })
           .returning();
         if (!inserted) return fail("钉标签失败，请重试");
         anchor = inserted;

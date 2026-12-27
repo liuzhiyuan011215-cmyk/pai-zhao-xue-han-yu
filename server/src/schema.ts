@@ -47,6 +47,9 @@ export const wordAnchors = sqliteTable("word_anchors", {
   photoId: integer("photo_id").notNull(),
   x: real("x").notNull(),
   y: real("y").notNull(),
+  // Optional bounding box width/height (% of photo, 0-100) for tight sticker crops.
+  w: real("w"),
+  h: real("h"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

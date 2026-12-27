@@ -29,6 +29,13 @@
       "when": 1798374000000,
       "tag": "0004_korean_learning_fields",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798375200000,
+      "tag": "0005_anchor_bbox",
+      "breakpoints": true
     }
   ]
 }

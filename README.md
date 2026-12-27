@@ -14,7 +14,7 @@ Muse web artifact（TypeScript Space）的源码快照，导出于 2026-12-27，
 - `server/src/actions.ts` — 全部服务端 action（识别、点图补标、锚点移除、词库、复习、TTS 缓存）
 - `server/src/schema.ts` — Drizzle schema：`photos` / `words`（korean_key 唯一，含音变/词源/搭配字段）/ `word_anchors`
 - `server/src/privileged.ts` — 特权能力声明（韩语 TTS 合成）
-- `drizzle/` — SQL 迁移（0003 为重复词合并迁移，0004 为新增 `pronunciation` / `etymology` / `collocations` 列）
+- `drizzle/` — SQL 迁移（0003 重复词合并，0004 新增音变/词源/搭配，0005 新增锚点 `w/h` 裁切框用于贴纸墙）
 - `DATA-PLAN.md` — 数据与设计决策记录（识别、TTS、去重算法的来龙去脉）
 - `space.json` / `package.json` — Muse artifact 元数据与依赖
 
