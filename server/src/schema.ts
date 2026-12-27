@@ -28,6 +28,8 @@ export const words = sqliteTable("words", {
   collocations: text("collocations").notNull().default(""),
   exampleKo: text("example_ko").notNull(),
   exampleZh: text("example_zh").notNull(),
+  // Optional transparent PNG cutout sticker blob key (populated by Muse cutout model).
+  stickerBlobKey: text("sticker_blob_key").notNull().default(""),
   // Derived mastery tier 0..5 from FSRS stability (stage 5 = stability >= 30d).
   stage: integer("stage").notNull().default(0),
   // FSRS-5 memory state: stability (days until 90% retrievability), difficulty (1..10), lapses.

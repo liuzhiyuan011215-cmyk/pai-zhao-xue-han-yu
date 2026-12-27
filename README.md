@@ -8,14 +8,14 @@ Muse web artifact（TypeScript Space）的源码快照，导出于 2026-12-27，
 
 ## 结构
 
-- `client/src/App.tsx` — 全部前端 UI（照片 / 复习 / 词库三页，液态玻璃风格、标签防重叠避让、点图补标、跟读对比）
+- `client/src/App.tsx` — 全部前端 UI（CapWords 风格无框日期分组贴纸墙、透明贴纸轮廓白边、顶部迷你贴纸胶片条、歌词式目标词高亮例句、点图补标、跟读对比）
 - `client/src/components/liquid-glass/` — 液态玻璃组件（WebGL2 真折射）
-- `client/src/theme.css` — 设计 token（黑白 + iOS 蓝，深浅色）
-- `server/src/actions.ts` — 全部服务端 action（识别、点图补标、锚点移除、词库、FSRS 复习、TTS 缓存）
+- `client/src/theme.css` — 设计 token（暖白手账底 / 深色炭黑、贴纸轮廓白边与暖橙高亮）
+- `server/src/actions.ts` — 全部服务端 action（识别、点图补标、锚点移除、词库、FSRS 复习、TTS 缓存、`stickerUrl` 贴纸输出）
 - `server/src/fsrs.ts` — 零依赖 Anki 开源 FSRS-5 记忆调度核心（官方 19 参数、90% 留存率、4 档间隔预告）
-- `server/src/schema.ts` — Drizzle schema：`photos` / `words`（korean_key 唯一，含音变/词源/搭配与 FSRS 状态）/ `word_anchors`
-- `server/src/privileged.ts` — 特权能力声明（韩语 TTS 合成）
-- `drizzle/` — SQL 迁移（0003 重复词合并，0004 音变/词源/搭配，0005 锚点裁切框，0006 FSRS 字段）
+- `server/src/schema.ts` — Drizzle schema：`photos` / `words`（含 `sticker_blob_key` 透明贴纸键与 FSRS 状态）/ `word_anchors`
+- `server/src/privileged.ts` — 特权能力声明（韩语 TTS 合成；可扩展 Muse 抠图模型）
+- `drizzle/` — SQL 迁移（0003 去重，0004 音变/词源/搭配，0005 锚点裁切框，0006 FSRS 字段，0007 透明贴纸键）
 - `DATA-PLAN.md` — 数据与设计决策记录（识别、TTS、去重算法的来龙去脉）
 - `space.json` / `package.json` — Muse artifact 元数据与依赖
 

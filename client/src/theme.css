@@ -24,22 +24,23 @@
 
 :root {
   color-scheme: light dark;
-  /* Apple palette: pure white alternating with iOS system light grey. */
-  --bg: #efeff4;
+  /* CapWords-inspired warm paper canvas with crisp deep ink typography. */
+  --bg: #f6f5f1;
   --surface: #ffffff;
-  --text: #1d1d1f;
-  --dim: #6e6e73;
-  --border: rgba(60, 60, 67, 0.14);
+  --text: #1c222e;
+  --dim: #737780;
+  --border: rgba(28, 34, 46, 0.10);
   --accent: #3291ff;
+  --warm: #e67e22;
   --on-accent: #ffffff;
   --danger: #ff3b30;
   /* iOS tertiary system fill: segmented tracks, search field, grey buttons. */
-  --fill: rgba(120, 120, 128, 0.12);
-  --fill-strong: rgba(120, 120, 128, 0.2);
+  --fill: rgba(28, 34, 46, 0.06);
+  --fill-strong: rgba(28, 34, 46, 0.13);
   /* Glass material: translucent surface, backdrop blur, specular rim. */
-  --glass-bg: rgba(255, 255, 255, 0.62);
-  --glass-rim: rgba(255, 255, 255, 0.75);
-  --glass-edge: rgba(0, 0, 0, 0.06);
+  --glass-bg: rgba(255, 255, 255, 0.72);
+  --glass-rim: rgba(255, 255, 255, 0.85);
+  --glass-edge: rgba(28, 34, 46, 0.07);
   --lens: #ffffff;
   --radius: 20px;
   --space-surface: var(--surface);
@@ -51,17 +52,18 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0b0b0d;
+    --bg: #0c0c0e;
     --surface: #1c1c1e;
     --text: #f5f5f7;
     --dim: #98989f;
     --border: rgba(84, 84, 88, 0.45);
     --accent: #3291ff;
+    --warm: #ff9a3c;
     --on-accent: #ffffff;
     --danger: #ff453a;
     --fill: rgba(120, 120, 128, 0.24);
     --fill-strong: rgba(120, 120, 128, 0.34);
-    --glass-bg: rgba(28, 28, 30, 0.58);
+    --glass-bg: rgba(28, 28, 30, 0.62);
     --glass-rim: rgba(255, 255, 255, 0.22);
     --glass-edge: rgba(255, 255, 255, 0.08);
     --lens: #48484a;
@@ -124,37 +126,84 @@
     0 4px 14px rgba(0, 0, 0, 0.24);
 }
 
-/* CapWords-inspired physical sticker card: tactile white paper rim + soft
-   layered drop shadow + smooth GPU 3D flip. */
-.sticker-card {
+/* CapWords-style frameless die-cut sticker: white paper contour around
+   transparent PNG cutout silhouettes + soft floating drop shadow. */
+.sticker-cutout {
+  filter:
+    drop-shadow(0 0 1px #ffffff)
+    drop-shadow(2.5px 0 0 #ffffff)
+    drop-shadow(-2.5px 0 0 #ffffff)
+    drop-shadow(0 2.5px 0 #ffffff)
+    drop-shadow(0 -2.5px 0 #ffffff)
+    drop-shadow(0 8px 14px rgba(20, 24, 38, 0.14));
+}
+
+/* Fallback tactile paper badge before a transparent cutout PNG exists. */
+.sticker-badge {
+  border: 3.5px solid #ffffff;
   box-shadow:
-    inset 0 1px 0 var(--glass-rim),
-    0 0 0 0.5px var(--border),
-    0 2px 6px rgba(0, 0, 0, 0.05),
-    0 10px 22px rgba(0, 0, 0, 0.07);
+    0 2px 6px rgba(20, 24, 38, 0.08),
+    0 10px 20px rgba(20, 24, 38, 0.12);
 }
-.flip-scene {
-  perspective: 900px;
+
+/* White die-cut paper pill overlapping the bottom edge of a sticker. */
+.sticker-label {
+  background: #ffffff;
+  color: #1c222e;
+  box-shadow:
+    0 0 0 2px #ffffff,
+    0 4px 12px rgba(20, 24, 38, 0.11);
 }
-.flip-inner {
-  position: relative;
-  transform-style: preserve-3d;
-  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+
+/* Soft warm halo behind a featured object cutout in detail / review views. */
+.sticker-glow {
+  background: radial-gradient(
+    circle,
+    rgba(244, 198, 114, 0.36) 0%,
+    rgba(244, 198, 114, 0.10) 52%,
+    transparent 74%
+  );
 }
-.flip-inner[data-flipped="true"] {
-  transform: rotateY(180deg);
+@media (prefers-color-scheme: dark) {
+  .sticker-glow {
+    background: radial-gradient(
+      circle,
+      rgba(255, 168, 76, 0.22) 0%,
+      rgba(255, 168, 76, 0.05) 52%,
+      transparent 74%
+    );
+  }
 }
-.flip-face {
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
+
+/* Editorial serif date header ("5月07"). */
+.date-serif {
+  font-family: Georgia, "Times New Roman", "Songti SC", "STSong", serif;
 }
-.flip-back {
-  position: absolute;
-  inset: 0;
-  transform: rotateY(180deg);
+
+/* CapWords-style floating circular capture shutter button. */
+.shutter-btn {
+  background: conic-gradient(
+    from 130deg,
+    #f6c953,
+    #f28b50,
+    #a87cf7,
+    #58b2ff,
+    #63d297,
+    #f6c953
+  );
+  padding: 3.5px;
+  box-shadow:
+    0 8px 24px rgba(20, 24, 38, 0.18),
+    0 2px 6px rgba(20, 24, 38, 0.10);
 }
-@media (prefers-reduced-motion: reduce) {
-  .flip-inner { transition: none; }
+
+/* Hide scrollbars on horizontal mini sticker filmstrip. */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 @keyframes pulse-dot {

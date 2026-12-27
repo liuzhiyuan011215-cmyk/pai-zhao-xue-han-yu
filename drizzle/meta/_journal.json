@@ -43,6 +43,13 @@
       "when": 1798376400000,
       "tag": "0006_fsrs_fields",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798377600000,
+      "tag": "0007_word_sticker",
+      "breakpoints": true
     }
   ]
 }

@@ -24,6 +24,7 @@ import {
   ImagePlus,
   Loader2,
   Mic,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
@@ -793,6 +794,53 @@ function fmtDate(iso: string): string {
   return `${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
+/** Editorial short date matching CapWords ("5月07", "12月27"). */
+function fmtEditorialDate(iso: string): string {
+  const d = new Date(iso);
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${d.getMonth() + 1}月${dd}`;
+}
+
+function dateBucketKey(iso: string): string {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+function groupWordsByDate(words: Word[]): { key: string; label: string; words: Word[] }[] {
+  const groups: { key: string; label: string; words: Word[] }[] = [];
+  const byKey = new Map<string, { key: string; label: string; words: Word[] }>();
+  for (const w of words) {
+    const key = dateBucketKey(w.createdAt);
+    let g = byKey.get(key);
+    if (!g) {
+      g = { key, label: fmtEditorialDate(w.createdAt), words: [] };
+      byKey.set(key, g);
+      groups.push(g);
+    }
+    g.words.push(w);
+  }
+  return groups;
+}
+
+/** Checks whether a Korean sentence token carries the target headword (for warm lyric highlight). */
+function tokenMatchesWord(token: string, targetKorean: string): boolean {
+  const clean = token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+  if (!clean || !targetKorean.trim()) return false;
+  const parts = targetKorean
+    .trim()
+    .split(/\s+/)
+    .map((p) => p.replace(/[^\p{L}\p{N}]/gu, ""))
+    .filter(Boolean);
+  for (const p of parts) {
+    if (p.length >= 2) {
+      if (clean.includes(p)) return true;
+    } else if (clean === p || (clean.startsWith(p) && /^[은는이가을를에의도로과와도만]?$/.test(clean.slice(1)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function nextReviewLabel(word: Word): string {
   if (word.due) return "待复习";
   const diff = new Date(word.nextReviewAt).getTime() - Date.now();
@@ -1012,10 +1060,12 @@ function ExampleSentence({
   ko,
   zh,
   speed,
+  highlightWord,
 }: {
   ko: string;
   zh: string;
   speed: number;
+  highlightWord?: string;
 }) {
   const speech = useSpeechStatus();
   if (!ko) return null;
@@ -1034,38 +1084,47 @@ function ExampleSentence({
   }
 
   return (
-    <div>
-      <div className="flex flex-wrap items-center gap-x-1 gap-y-1" lang="ko">
-        {tokens.map((tok, i) => {
-          const highlighted = activeRange != null && i >= activeRange[0] && i <= activeRange[1];
-          return (
-            <button
-              key={`${i}-${tok}`}
-              type="button"
-              aria-label={`从 ${tok} 念到下一个标点`}
-              onClick={() => {
-                const { endIndex, text } = sliceToPunctuation(tokens, i);
-                speak(text, speed, `slice:${ko}:${i}:${endIndex}`);
-              }}
-              className={`min-h-0 rounded-md px-1 py-0.5 text-lg leading-snug transition-colors active:bg-[var(--fill-strong)] ${
-                highlighted
-                  ? "bg-[var(--accent)]/15 font-medium text-[var(--accent)]"
-                  : "text-[var(--text)]"
-              }`}
-            >
-              {tok}
-            </button>
-          );
-        })}
-        <Press
-          ariaLabel={isFullPlaying ? "停止朗读例句" : "朗读整句例句"}
-          onClick={() => speak(ko, speed, fullKey)}
-          className="glass-tinted ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white"
-        >
-          {isFullPlaying ? <Square size={12} fill="currentColor" /> : <Volume2 size={16} />}
-        </Press>
+    <div className="flex items-start gap-3">
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5" lang="ko">
+          {tokens.map((tok, i) => {
+            const playing = activeRange != null && i >= activeRange[0] && i <= activeRange[1];
+            const isTarget = highlightWord ? tokenMatchesWord(tok, highlightWord) : false;
+            return (
+              <button
+                key={`${i}-${tok}`}
+                type="button"
+                aria-label={`从 ${tok} 念到下一个标点`}
+                onClick={() => {
+                  const { endIndex, text } = sliceToPunctuation(tokens, i);
+                  speak(text, speed, `slice:${ko}:${i}:${endIndex}`);
+                }}
+                className={`min-h-0 rounded-md px-0.5 py-0.5 text-[19px] font-semibold leading-snug transition-colors active:bg-[var(--fill-strong)] ${
+                  playing
+                    ? "bg-[var(--warm)]/15 text-[var(--warm)]"
+                    : isTarget
+                      ? "text-[var(--warm)]"
+                      : "text-[var(--text)]"
+                }`}
+              >
+                {tok}
+              </button>
+            );
+          })}
+        </div>
+        {zh && <p className="mt-2 text-[15px] leading-relaxed text-[var(--text)]/80">{zh}</p>}
       </div>
-      {zh && <p className="mt-1.5 text-sm text-[var(--dim)]">{zh}</p>}
+      <Press
+        ariaLabel={isFullPlaying ? "停止朗读例句" : "朗读整句例句"}
+        onClick={() => speak(ko, speed, fullKey)}
+        className={`mt-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors ${
+          isFullPlaying
+            ? "bg-[var(--warm)] text-white"
+            : "bg-[var(--warm)]/12 text-[var(--warm)]"
+        }`}
+      >
+        {isFullPlaying ? <Square size={12} fill="currentColor" /> : <Volume2 size={18} />}
+      </Press>
     </div>
   );
 }
@@ -1167,7 +1226,7 @@ function stickerZoom(word: Pick<Word, "w" | "h">): number {
   return Math.min(2.6, Math.max(1.12, 74 / span));
 }
 
-/** Focused object thumbnail: crops tightly onto the object's (x%, y%, w, h) anchor. */
+/** Focused object thumbnail: prefers transparent cutout sticker, falls back to anchor crop. */
 function AnchorThumb({
   word,
   sizeClass,
@@ -1177,6 +1236,18 @@ function AnchorThumb({
   sizeClass: string;
   roundedClass?: string;
 }) {
+  if (word.stickerUrl) {
+    return (
+      <span className={`flex shrink-0 items-center justify-center overflow-visible ${sizeClass}`}>
+        <img
+          src={word.stickerUrl}
+          alt=""
+          loading="lazy"
+          className="max-h-full max-w-full object-contain drop-shadow-[0_2px_4px_rgba(20,24,38,0.16)]"
+        />
+      </span>
+    );
+  }
   if (!word.photoUrl) {
     return (
       <span className={`flex shrink-0 items-center justify-center bg-[var(--fill)] text-[var(--dim)] ${roundedClass} ${sizeClass}`}>
@@ -1205,204 +1276,82 @@ function AnchorThumb({
 }
 
 /**
- * CapWords-inspired tactile sticker card: single-object cropped photo inside a
- * white paper rim, quick-play speaker badge, and 3D tap-to-flip backside with
- * etymology, collocation, and example sentence.
+ * CapWords-style frameless die-cut sticker tile:
+ * - When a transparent PNG cutout (`stickerUrl`) exists, it floats directly on
+ *   the paper canvas with a crisp white contour rim (`.sticker-cutout`).
+ * - Before cutout generation, renders a clean compact die-cut badge rather than
+ *   a heavy boxed card, with the white sticker pill overlapping the lower edge.
  */
-function StickerCard({
+function StickerTile({
   word,
   index,
   speed,
-  onDetail,
+  onSelect,
 }: {
   word: Word;
   index: number;
   speed: number;
-  onDetail: (w: Word) => void;
+  onSelect: (w: Word) => void;
 }) {
-  const [flipped, setFlipped] = useState(false);
-  const speech = useSpeechStatus();
-  const playKey = `word:${word.id}:${word.korean}`;
-  const isPlaying = speech.kind === "playing" && speech.activeKey === playKey;
-  const firstCollocation = useMemo(() => parseCollocations(word.collocations)[0] ?? null, [word.collocations]);
-  const tilt = index % 2 === 0 ? "-rotate-[0.7deg]" : "rotate-[0.7deg]";
+  const tilt = index % 3 === 0 ? "-rotate-[1.2deg]" : index % 3 === 1 ? "rotate-[1.1deg]" : "-rotate-[0.4deg]";
   const x = word.x ?? 50;
   const y = word.y ?? 50;
   const zoom = stickerZoom(word);
 
-  const flipCard = () => {
-    const next = !flipped;
-    setFlipped(next);
-    if (next) {
-      prefetchSpeech(word.korean);
-      if (word.exampleKo) prefetchSpeech(word.exampleKo);
-      speak(word.korean, speed, playKey);
-    }
-  };
-
   return (
-    <div className={`flip-scene transition-transform duration-300 ${flipped ? "rotate-0" : `${tilt} hover:rotate-0`}`}>
-      <div className="flip-inner" data-flipped={flipped ? "true" : "false"}>
-        {/* Front: single-object sticker cutout + Korean headword */}
-        <div
-          role="button"
-          tabIndex={0}
-          aria-label={`翻转贴纸 ${word.korean}，${word.chinese}`}
-          onClick={flipCard}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              flipCard();
-            }
-          }}
-          className="flip-face sticker-card cursor-pointer rounded-[24px] bg-[var(--surface)] p-2 pb-3 text-left"
-        >
-          <div className="relative aspect-square w-full overflow-hidden rounded-[18px] bg-[var(--fill)]">
-            {word.photoUrl ? (
-              <img
-                src={word.photoUrl}
-                alt={word.chinese}
-                loading="lazy"
-                style={{
-                  objectPosition: `${x}% ${y}%`,
-                  transformOrigin: `${x}% ${y}%`,
-                  transform: `scale(${zoom})`,
-                }}
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center bg-[var(--fill)]">
-                <span lang="ko" className="text-4xl font-bold text-[var(--accent)]">
-                  {word.korean.slice(0, 2)}
-                </span>
-              </div>
-            )}
-            {word.due && (
-              <span
-                aria-label="待复习"
-                className="absolute left-2 top-2 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm"
-              >
-                待复习
-              </span>
-            )}
-            <button
-              type="button"
-              aria-label={isPlaying ? `停止朗读 ${word.korean}` : `朗读 ${word.korean}`}
-              onPointerDown={() => prefetchSpeech(word.korean)}
-              onClick={(e) => {
-                e.stopPropagation();
-                speak(word.korean, speed, playKey);
+    <button
+      type="button"
+      aria-label={`${word.korean}，${word.chinese}`}
+      onPointerDown={() => prefetchSpeech(word.korean)}
+      onClick={() => {
+        speak(word.korean, speed, `word:${word.id}:${word.korean}`);
+        onSelect(word);
+      }}
+      className={`group relative flex min-h-0 w-full flex-col items-center px-1 pt-1 text-center transition-transform duration-200 active:scale-[0.95] ${tilt} hover:rotate-0`}
+    >
+      <div className="relative flex h-32 w-full items-center justify-center">
+        {word.stickerUrl ? (
+          <img
+            src={word.stickerUrl}
+            alt={word.chinese}
+            loading="lazy"
+            className="sticker-cutout max-h-32 max-w-[86%] object-contain"
+          />
+        ) : word.photoUrl ? (
+          <div className="sticker-badge h-28 w-28 overflow-hidden rounded-[28px] bg-[var(--surface)]">
+            <img
+              src={word.photoUrl}
+              alt={word.chinese}
+              loading="lazy"
+              style={{
+                objectPosition: `${x}% ${y}%`,
+                transformOrigin: `${x}% ${y}%`,
+                transform: `scale(${zoom})`,
               }}
-              className={`photo-pill absolute bottom-2 right-2 flex h-8 min-h-8 w-8 items-center justify-center rounded-full ${
-                isPlaying ? "!bg-[var(--accent)] text-white" : "text-[var(--accent)]"
-              }`}
-            >
-              {isPlaying ? <Square size={11} fill="currentColor" /> : <Volume2 size={15} />}
-            </button>
+              className="h-full w-full object-cover"
+            />
           </div>
-          <div className="mt-2.5 px-1">
-            <div className="flex items-baseline gap-1">
-              <span lang="ko" className="truncate text-[17px] font-bold leading-snug text-[var(--text)]">
-                {word.korean}
-              </span>
-              {word.pronunciation && (
-                <span lang="ko" className="shrink-0 text-[11px] font-medium text-[var(--accent)]">
-                  [{word.pronunciation}]
-                </span>
-              )}
-            </div>
-            <p className="mt-0.5 truncate text-xs text-[var(--dim)]">{word.chinese}</p>
-            {word.etymology ? (
-              <p className="mt-1 truncate text-[11px] text-[var(--dim)] opacity-80">{word.etymology}</p>
-            ) : (
-              <div className="mt-1.5 flex items-center justify-between">
-                <StageDots stage={word.stage} />
-                <span className="text-[10px] text-[var(--dim)]">点翻转</span>
-              </div>
-            )}
+        ) : (
+          <div className="sticker-badge flex h-24 w-24 items-center justify-center rounded-[26px] bg-[var(--surface)]">
+            <span lang="ko" className="text-3xl font-extrabold text-[var(--text)]">
+              {word.korean.slice(0, 2)}
+            </span>
           </div>
-        </div>
-
-        {/* Back: etymology, collocation, example sentence + open detail/shadowing */}
-        <div
-          role="button"
-          tabIndex={0}
-          aria-label={`翻回贴纸 ${word.korean}`}
-          onClick={flipCard}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              flipCard();
-            }
-          }}
-          className="flip-face flip-back sticker-card flex cursor-pointer flex-col justify-between rounded-[24px] bg-[var(--surface)] p-3.5 text-left"
-        >
-          <div className="min-h-0 flex-1 overflow-hidden">
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <p lang="ko" className="truncate text-base font-bold text-[var(--text)]">{word.korean}</p>
-                <p className="truncate text-xs text-[var(--dim)]">{word.chinese}</p>
-              </div>
-              <button
-                type="button"
-                aria-label={`朗读 ${word.korean}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  speak(word.korean, speed, playKey);
-                }}
-                className="flex h-7 min-h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--fill)] text-[var(--accent)]"
-              >
-                <Volume2 size={14} />
-              </button>
-            </div>
-
-            {word.etymology && (
-              <p className="mt-2 truncate rounded-full bg-[var(--fill)] px-2.5 py-0.5 text-[11px] text-[var(--dim)]">
-                {word.etymology}
-              </p>
-            )}
-
-            {firstCollocation && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  speak(firstCollocation.ko, speed, `col:${firstCollocation.ko}`);
-                }}
-                className="mt-2 block w-full min-h-0 truncate rounded-[10px] bg-[var(--fill)] px-2 py-1 text-left text-xs text-[var(--text)]"
-              >
-                <span lang="ko" className="font-medium text-[var(--accent)]">{firstCollocation.ko}</span>
-                {firstCollocation.zh && <span className="ml-1 text-[var(--dim)]">{firstCollocation.zh}</span>}
-              </button>
-            )}
-
-            {word.exampleKo && (
-              <div className="mt-2">
-                <p lang="ko" className="line-clamp-3 text-xs leading-relaxed text-[var(--text)]">
-                  {word.exampleKo}
-                </p>
-                {word.exampleZh && (
-                  <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--dim)]">{word.exampleZh}</p>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="mt-2 flex items-center gap-1.5 pt-1">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDetail(word);
-              }}
-              className="flex h-8 min-h-8 flex-1 items-center justify-center rounded-full bg-[var(--accent)] text-xs font-semibold text-white"
-            >
-              详情 · 跟读
-            </button>
-          </div>
-        </div>
+        )}
       </div>
-    </div>
+
+      <span className="sticker-label relative -mt-2.5 inline-flex max-w-[96%] flex-col items-center rounded-[14px] px-3 py-1">
+        {word.due && (
+          <span
+            aria-label="待复习"
+            className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[var(--warm)] ring-2 ring-white"
+          />
+        )}
+        <span lang="ko" className="max-w-full truncate text-[16px] font-extrabold leading-snug tracking-tight">
+          {word.korean}
+        </span>
+      </span>
+    </button>
   );
 }
 
@@ -1437,19 +1386,24 @@ const formInputCls =
 
 function WordSheet({
   word,
+  siblings,
   photoContextId,
   speed,
   setSpeed,
+  onSelectWord,
   onClose,
 }: {
   word: Word;
+  siblings: Word[];
   photoContextId: number | null;
   speed: number;
   setSpeed: (s: number) => void;
+  onSelectWord: (w: Word) => void;
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [form, setForm] = useState({
     korean: word.korean,
@@ -1462,7 +1416,11 @@ function WordSheet({
     exampleZh: word.exampleZh,
   });
   const [formError, setFormError] = useState("");
+  const speech = useSpeechStatus();
+  const collocations = useMemo(() => parseCollocations(word.collocations), [word.collocations]);
   const invalidate = () => queryClient.invalidateQueries();
+  const headPlayKey = `word:${word.id}:${word.korean}`;
+  const isHeadPlaying = speech.kind === "playing" && speech.activeKey === headPlayKey;
 
   useEffect(() => {
     prefetchSpeech(word.korean);
@@ -1501,113 +1459,270 @@ function WordSheet({
     onError: () => setFormError("移出标签失败，请重试"),
   });
 
-  return (
-    <div className="fixed inset-0 z-40 flex items-end justify-center" role="dialog" aria-modal="true" aria-label={`单词 ${word.korean}`}>
-      <button type="button" aria-label="关闭词卡" className="absolute inset-0 bg-black/40" onClick={onClose} />
-      <div className="relative max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pb-safe pt-2.5 shadow-[0_-12px_40px_rgba(0,0,0,0.18)]">
-        <div aria-hidden="true" className="mx-auto mb-4 h-[5px] w-9 rounded-full bg-[var(--fill-strong)]" />
-        <div className="mb-2 flex items-start justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2 pt-1.5 text-[13px] text-[var(--dim)]">
-            <StageDots stage={word.stage} />
-            <span>{nextReviewLabel(word)}</span>
-            {word.reviewCount > 0 && <span>· 已复习 {word.reviewCount} 次</span>}
-            {word.photoCount > 1 && <span>· 在 {word.photoCount} 张照片里</span>}
-          </div>
-          <Press
-            ariaLabel="关闭"
-            onClick={onClose}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--fill)] text-[var(--dim)]"
-          >
-            <X size={16} strokeWidth={2.5} />
-          </Press>
-        </div>
+  const stripWords = useMemo(() => {
+    if (siblings.length <= 1) return [];
+    return siblings.some((w) => w.id === word.id) ? siblings : [word, ...siblings];
+  }, [siblings, word]);
 
+  return (
+    <div
+      className="fixed inset-0 z-40 flex flex-col bg-[var(--bg)]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`单词 ${word.korean}`}
+    >
+      <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      {/* Editorial top bar matching CapWords: back, serif date + count, overflow menu */}
+      <div
+        className="mx-auto flex w-full max-w-lg items-center justify-between px-4 pb-2"
+        style={{ paddingTop: "calc(env(safe-area-inset-top, 0px) + 0.75rem)" }}
+      >
+        <Press
+          ariaLabel="返回"
+          onClick={onClose}
+          className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text)]"
+        >
+          <ChevronLeft size={24} strokeWidth={2.2} />
+        </Press>
+        <div className="text-center">
+          <p className="date-serif text-[20px] font-medium leading-tight text-[var(--text)]">
+            {fmtEditorialDate(word.createdAt)}
+          </p>
+          <p className="text-[11px] text-[var(--dim)]">
+            {stripWords.length > 1 ? `${stripWords.length} 个单词` : nextReviewLabel(word)}
+          </p>
+        </div>
+        <div className="relative">
+          <Press
+            ariaLabel="更多操作"
+            onClick={() => {
+              setMenuOpen((v) => !v);
+              setConfirmDelete(false);
+            }}
+            className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--text)] shadow-sm"
+          >
+            <MoreHorizontal size={19} />
+          </Press>
+          {menuOpen && !editing && (
+            <>
+              <button
+                type="button"
+                aria-label="关闭菜单"
+                onClick={() => setMenuOpen(false)}
+                className="fixed inset-0 z-10 cursor-default"
+              />
+              <div className="glass-chrome absolute right-0 top-12 z-20 w-48 overflow-hidden rounded-[18px] p-1.5 text-left">
+                <div className="flex items-center justify-between px-2.5 py-1.5">
+                  <span className="text-xs text-[var(--dim)]">朗读语速</span>
+                  <SpeedToggle speed={speed} setSpeed={setSpeed} />
+                </div>
+                <div className="my-1 border-t border-[var(--border)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForm({
+                      korean: word.korean,
+                      chinese: word.chinese,
+                      pronunciation: word.pronunciation,
+                      etymology: word.etymology,
+                      collocations: word.collocations,
+                      romanization: word.romanization,
+                      exampleKo: word.exampleKo,
+                      exampleZh: word.exampleZh,
+                    });
+                    setMenuOpen(false);
+                    setEditing(true);
+                  }}
+                  className="flex min-h-0 w-full items-center gap-2 rounded-[12px] px-3 py-2 text-sm text-[var(--text)] active:bg-[var(--fill)]"
+                >
+                  <Pencil size={14} /> 纠正词条
+                </button>
+                {photoContextId != null && (
+                  <button
+                    type="button"
+                    disabled={unpin.isPending}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      unpin.mutate();
+                    }}
+                    className="flex min-h-0 w-full items-center gap-2 rounded-[12px] px-3 py-2 text-sm text-[var(--dim)] active:bg-[var(--fill)]"
+                  >
+                    <X size={14} /> 仅移出本图
+                  </button>
+                )}
+                {confirmDelete ? (
+                  <button
+                    type="button"
+                    disabled={remove.isPending}
+                    onClick={() => remove.mutate()}
+                    className="flex min-h-0 w-full items-center gap-2 rounded-[12px] bg-[var(--danger)] px-3 py-2 text-sm font-semibold text-white"
+                  >
+                    <Trash2 size={14} /> 确认永久删除
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="flex min-h-0 w-full items-center gap-2 rounded-[12px] px-3 py-2 text-sm text-[var(--danger)] active:bg-[var(--fill)]"
+                  >
+                    <Trash2 size={14} /> 删除单词
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Horizontal mini sticker filmstrip (CapWords top ribbon) */}
+      {stripWords.length > 1 && !editing && (
+        <div className="mx-auto w-full max-w-lg px-4 pb-2 pt-1">
+          <div className="no-scrollbar flex items-center gap-3 overflow-x-auto py-1">
+            {stripWords.map((item) => {
+              const active = item.id === word.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-label={`切换到 ${item.korean}`}
+                  aria-current={active ? "true" : undefined}
+                  onClick={() => {
+                    if (item.id !== word.id) {
+                      onSelectWord(item);
+                      speak(item.korean, speed, `word:${item.id}:${item.korean}`);
+                    }
+                  }}
+                  className={`relative flex h-11 min-h-0 w-11 shrink-0 items-center justify-center transition-all ${
+                    active ? "scale-110 opacity-100" : "opacity-45 hover:opacity-80"
+                  }`}
+                >
+                  <AnchorThumb
+                    word={item}
+                    sizeClass="h-10 w-10"
+                    roundedClass="rounded-[12px]"
+                  />
+                  {active && (
+                    <span className="absolute -bottom-1.5 h-1 w-4 rounded-full bg-[var(--warm)]" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Main scrollable content */}
+      <div className="mx-auto w-full max-w-lg flex-1 overflow-y-auto px-6 pb-safe pt-3">
         {!editing ? (
-          <div className="pb-5">
-            <div className="flex items-center gap-3">
+          <div className="pb-10">
+            {/* Hero cutout sticker with warm halo when transparent PNG is ready */}
+            {word.stickerUrl && (
+              <div className="mb-4 flex justify-center">
+                <button
+                  type="button"
+                  aria-label={`朗读 ${word.korean}`}
+                  onClick={() => speak(word.korean, speed, headPlayKey)}
+                  className="sticker-glow flex h-44 w-44 items-center justify-center rounded-full p-3 transition-transform active:scale-95"
+                >
+                  <img
+                    src={word.stickerUrl}
+                    alt={word.chinese}
+                    className="sticker-cutout max-h-36 max-w-36 object-contain"
+                  />
+                </button>
+              </div>
+            )}
+
+            {/* Editorial bold left-aligned headword */}
+            <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h2 lang="ko" className="text-4xl font-bold tracking-tight text-[var(--text)]">{word.korean}</h2>
+                <h2 lang="ko" className="text-[36px] font-extrabold leading-[1.12] tracking-tight text-[var(--text)]">
+                  {word.korean}
+                </h2>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <span className="text-[18px] font-medium text-[var(--dim)]">{word.chinese}</span>
                   {word.pronunciation && (
-                    <span lang="ko" className="text-base font-medium text-[var(--accent)]">[{word.pronunciation}]</span>
+                    <span lang="ko" className="rounded-full bg-[var(--warm)]/12 px-2.5 py-0.5 text-xs font-semibold text-[var(--warm)]">
+                      [{word.pronunciation}]
+                    </span>
                   )}
                 </div>
               </div>
-              <SpeakerButton word={word} speed={speed} filled />
-              <div className="ml-auto">
-                <SpeedToggle speed={speed} setSpeed={setSpeed} />
-              </div>
+              <Press
+                ariaLabel={isHeadPlaying ? `停止朗读 ${word.korean}` : `朗读 ${word.korean}`}
+                onPressStart={() => prefetchSpeech(word.korean)}
+                onClick={() => speak(word.korean, speed, headPlayKey)}
+                className={`mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors ${
+                  isHeadPlaying
+                    ? "bg-[var(--warm)] text-white"
+                    : "bg-[var(--warm)]/12 text-[var(--warm)]"
+                }`}
+              >
+                {isHeadPlaying ? <Square size={15} fill="currentColor" /> : <Volume2 size={21} />}
+              </Press>
             </div>
 
-            <div className="mt-2.5 flex flex-wrap items-center gap-2">
-              <p className="text-xl font-medium text-[var(--text)]">{word.chinese}</p>
-              {word.etymology && (
-                <span className="rounded-full bg-[var(--fill)] px-2.5 py-0.5 text-xs font-medium text-[var(--dim)]">
-                  {word.etymology}
-                </span>
-              )}
-            </div>
-            {word.romanization && (
-              <p className="mt-1 text-xs text-[var(--dim)]">罗马音：{word.romanization}</p>
+            {(word.etymology || word.romanization) && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
+                {word.etymology && (
+                  <span className="rounded-full bg-[var(--surface)] px-3 py-1 font-medium text-[var(--text)]/80 shadow-sm">
+                    {word.etymology}
+                  </span>
+                )}
+                {word.romanization && <span className="opacity-75">[{word.romanization}]</span>}
+              </div>
             )}
 
-            <CollocationsBlock raw={word.collocations} speed={speed} />
+            {/* Lyric-style muted collocations above the featured example */}
+            {collocations.length > 0 && (
+              <div className="mt-7 space-y-3">
+                {collocations.map((c, idx) => {
+                  const key = `col:${c.ko}`;
+                  const playing = speech.kind === "playing" && speech.activeKey === key;
+                  return (
+                    <button
+                      key={`${idx}-${c.ko}`}
+                      type="button"
+                      onClick={() => speak(c.ko, speed, key)}
+                      className={`block w-full min-h-0 text-left transition-opacity ${
+                        playing ? "opacity-100" : "opacity-55 hover:opacity-85"
+                      }`}
+                    >
+                      <p lang="ko" className={`text-[17px] font-semibold leading-snug ${playing ? "text-[var(--warm)]" : "text-[var(--text)]"}`}>
+                        {c.ko}
+                      </p>
+                      {c.zh && <p className="mt-0.5 text-sm text-[var(--dim)]">{c.zh}</p>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
+            {/* Featured lyric-style example sentence with warm target-word highlight */}
             {word.exampleKo && (
-              <div className="mt-4 rounded-[20px] bg-[var(--fill)] p-4">
-                <p className="mb-2 text-xs text-[var(--dim)]">例句 · 点任意词念到下个标点</p>
-                <ExampleSentence ko={word.exampleKo} zh={word.exampleZh} speed={speed} />
+              <div className="mt-7 border-t border-[var(--border)] pt-6">
+                <ExampleSentence
+                  ko={word.exampleKo}
+                  zh={word.exampleZh}
+                  speed={speed}
+                  highlightWord={word.korean}
+                />
+                <p className="mt-2 text-[11px] text-[var(--dim)] opacity-75">
+                  点例句任意词从该词念到下一个标点
+                </p>
                 <ShadowingBar compareText={word.exampleKo} speed={speed} />
               </div>
             )}
 
-            {formError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{formError}</p>}
-
-            <div className="mt-5 flex gap-2.5">
-              <Press
-                onClick={() => {
-                  setForm({
-                    korean: word.korean,
-                    chinese: word.chinese,
-                    pronunciation: word.pronunciation,
-                    etymology: word.etymology,
-                    collocations: word.collocations,
-                    romanization: word.romanization,
-                    exampleKo: word.exampleKo,
-                    exampleZh: word.exampleZh,
-                  });
-                  setEditing(true);
-                }}
-                className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--fill)] font-medium text-[var(--text)]"
-              >
-                <Pencil size={15} /> 纠正
-              </Press>
-              {photoContextId != null && (
-                <Press
-                  onClick={() => unpin.mutate()}
-                  disabled={unpin.isPending}
-                  className="flex h-12 flex-1 items-center justify-center rounded-full bg-[var(--fill)] text-sm font-medium text-[var(--dim)]"
-                >
-                  仅移出本图
-                </Press>
-              )}
-              {confirmDelete ? (
-                <Press
-                  onClick={() => remove.mutate()}
-                  disabled={remove.isPending}
-                  className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--danger)] font-medium text-white"
-                >
-                  <Trash2 size={15} /> 确认删除
-                </Press>
-              ) : (
-                <Press
-                  onClick={() => setConfirmDelete(true)}
-                  className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--fill)] font-medium text-[var(--danger)]"
-                >
-                  <Trash2 size={15} /> 删词
-                </Press>
-              )}
+            {/* Subtle FSRS memory footer */}
+            <div className="mt-8 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
+              <StageDots stage={word.stage} />
+              <span>{nextReviewLabel(word)}</span>
+              {word.reviewCount > 0 && <span>· 已复习 {word.reviewCount} 次</span>}
+              {word.photoCount > 1 && <span>· 出现在 {word.photoCount} 张照片</span>}
             </div>
+
+            {formError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{formError}</p>}
           </div>
         ) : (
           <form
@@ -1620,9 +1735,9 @@ function WordSheet({
               setFormError("");
               update.mutate();
             }}
-            className="pb-5"
+            className="pb-10"
           >
-            <div className="rounded-[20px] bg-[var(--fill)] [&>*+*]:border-t [&>*+*]:border-[var(--border)]">
+            <div className="rounded-[20px] bg-[var(--surface)] [&>*+*]:border-t [&>*+*]:border-[var(--border)]">
               <FormRow label="韩语">
                 <input {...FIELDS.updateWord.korean} aria-label="韩语" className={formInputCls} value={form.korean} onChange={(e) => setForm({ ...form, korean: e.target.value })} />
               </FormRow>
@@ -1658,7 +1773,7 @@ function WordSheet({
             </div>
             {formError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{formError}</p>}
             <div className="mt-5 flex gap-3">
-              <Press onClick={() => setEditing(false)} className="flex h-12 flex-1 items-center justify-center rounded-full bg-[var(--fill)] font-medium text-[var(--text)]">
+              <Press onClick={() => setEditing(false)} className="flex h-12 flex-1 items-center justify-center rounded-full bg-[var(--surface)] font-medium text-[var(--text)]">
                 取消
               </Press>
               <Press
@@ -2152,7 +2267,17 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
         <p role="status" className="mb-3 text-center text-xs text-[var(--accent)]">{requeueNotice}</p>
       )}
 
-      {current.photoUrl ? (
+      {current.stickerUrl ? (
+        <div className="flex justify-center py-4">
+          <div className="sticker-glow flex h-56 w-56 items-center justify-center rounded-full p-4">
+            <img
+              src={current.stickerUrl}
+              alt="复习物品贴纸，看实物想韩语"
+              className="sticker-cutout max-h-48 max-w-48 object-contain"
+            />
+          </div>
+        </div>
+      ) : current.photoUrl ? (
         <LabeledPhoto
           url={current.photoUrl}
           width={current.photoWidth}
@@ -2222,7 +2347,12 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
 
             {current.exampleKo && (
               <div className="mt-4 rounded-[16px] bg-[var(--fill)] p-3.5 text-left">
-                <ExampleSentence ko={current.exampleKo} zh={current.exampleZh} speed={speed} />
+                <ExampleSentence
+                  ko={current.exampleKo}
+                  zh={current.exampleZh}
+                  speed={speed}
+                  highlightWord={current.korean}
+                />
                 <ShadowingBar compareText={current.exampleKo} speed={speed} />
               </div>
             )}
@@ -2409,7 +2539,7 @@ function LibraryView({
 
       {all.length > 0 && (
         <div className="mt-3">
-          <Segmented
+          <Segmented<LibraryFilter>
             variant="small"
             ariaLabel="词库筛选"
             value={filter}
@@ -2582,21 +2712,26 @@ export function App() {
   const duePreview: Word[] = home.data?.duePreview ?? [];
   const totalWords = home.data?.totalWords ?? 0;
   const dueCount = home.data?.dueCount ?? 0;
+  const dateGroups = useMemo(() => groupWordsByDate(recentWords), [recentWords]);
 
   // Selected word may come from photo detail before library query loads;
   // fall back to a snapshot passed through onWord.
   const [wordSnapshot, setWordSnapshot] = useState<Word | null>(null);
-  const openWord = (w: Word, fromPhotoId: number | null = null) => {
+  const [wordSiblings, setWordSiblings] = useState<Word[]>([]);
+  const openWord = (w: Word, fromPhotoId: number | null = null, siblings: Word[] = []) => {
     setWordSnapshot(w);
     setSelectedWordId(w.id);
     setSelectedPhotoContextId(fromPhotoId);
+    setWordSiblings(siblings);
   };
   const sheetWord = selectedWord ?? wordSnapshot;
+  const activeSiblings = wordSiblings.length > 0 ? wordSiblings : (allWords.data?.words ?? recentWords);
 
   useEffect(() => {
     if (selectedWordId == null) {
       setWordSnapshot(null);
       setSelectedPhotoContextId(null);
+      setWordSiblings([]);
     }
   }, [selectedWordId]);
 
@@ -2642,16 +2777,28 @@ export function App() {
           <LibraryView speed={speed} onWord={(w) => openWord(w, null)} />
         ) : (
           <div>
-            <div className="flex items-end justify-between gap-3">
-              <div className="min-w-0">
-                <h1 className="text-[34px] font-bold leading-tight tracking-tight text-[var(--text)]">拍照学韩语</h1>
-                <p className="mt-1 text-sm text-[var(--dim)]">
-                  {home.data
-                    ? `已收集 ${totalWords} 张贴纸${home.data.masteredCount > 0 ? ` · 已掌握 ${home.data.masteredCount} 个` : ""}`
-                    : "拍身边的实物，变成韩语单词贴纸"}
-                </p>
+            {/* Ultra-clean top bar: editorial switch + album button */}
+            <div className="flex items-center justify-between gap-2">
+              <Segmented<HomeViewMode>
+                variant="small"
+                ariaLabel="首页展示切换"
+                value={homeView}
+                onChange={setHomeView}
+                options={[
+                  { value: "stickers", label: "贴纸墙" },
+                  { value: "album", label: `原图 ${photos.length}` },
+                ]}
+              />
+              <div className="flex items-center gap-2">
+                <Press
+                  onClick={() => albumRef.current?.click()}
+                  ariaLabel="从相册选照片"
+                  className="flex h-9 items-center gap-1.5 rounded-full bg-[var(--surface)] px-3.5 text-xs font-medium text-[var(--text)] shadow-sm"
+                >
+                  <ImagePlus size={15} className="text-[var(--warm)]" /> 相册
+                </Press>
+                <SpeedToggle speed={speed} setSpeed={setSpeed} />
               </div>
-              <SpeedToggle speed={speed} setSpeed={setSpeed} />
             </div>
 
             <input ref={cameraRef} type="file" accept="image/*" capture="environment" aria-label="拍照" className="hidden" onChange={handleFile} />
@@ -2696,109 +2843,83 @@ export function App() {
                 </div>
               </div>
             ) : (
-              <>
-                {uploadError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{uploadError}</p>}
-                <div className="mt-4 flex gap-2.5">
-                  <Press
-                    onClick={() => cameraRef.current?.click()}
-                    ariaLabel="拍照制作贴纸"
-                    className="glass-tinted flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-[var(--accent)] text-base font-semibold text-white"
-                  >
-                    <Camera size={19} /> 拍照制作贴纸
-                  </Press>
-                  <Press
-                    onClick={() => albumRef.current?.click()}
-                    ariaLabel="从相册选照片"
-                    className="glass-plain flex h-12 items-center justify-center gap-1.5 rounded-full bg-[var(--surface)] px-5 font-medium text-[var(--text)]"
-                  >
-                    <ImagePlus size={18} className="text-[var(--accent)]" /> 相册
-                  </Press>
-                </div>
-              </>
+              uploadError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{uploadError}</p>
             )}
 
             {dueCount > 0 && !pending && (
-              <div className="sticker-card mt-4 flex items-center gap-3 rounded-[22px] bg-[var(--surface)] p-3.5">
+              <button
+                type="button"
+                onClick={() => setTab("review")}
+                className="mt-4 flex w-full items-center gap-3 rounded-full bg-[var(--surface)] py-2 pl-2.5 pr-4 text-left shadow-sm transition-transform active:scale-[0.98]"
+              >
                 {duePreview.length > 0 && (
-                  <div className="flex shrink-0 -space-x-2.5 pl-0.5">
+                  <span className="flex shrink-0 -space-x-2">
                     {duePreview.slice(0, 3).map((w) => (
-                      <span key={w.id} className="rounded-full ring-2 ring-[var(--surface)]">
-                        <AnchorThumb word={w} sizeClass="h-10 w-10" roundedClass="rounded-full" />
+                      <span key={w.id} className="rounded-full bg-[var(--bg)] ring-2 ring-[var(--surface)]">
+                        <AnchorThumb word={w} sizeClass="h-8 w-8" roundedClass="rounded-full" />
                       </span>
                     ))}
-                  </div>
+                  </span>
                 )}
-                <div className="min-w-0 flex-1">
-                  <p className="text-[15px] font-semibold text-[var(--text)]">今日待复习 {dueCount} 个</p>
-                  <p className="truncate text-xs text-[var(--dim)]">看实物贴纸直接想韩语</p>
-                </div>
-                <Press
-                  onClick={() => setTab("review")}
-                  className="glass-tinted flex h-9 shrink-0 items-center rounded-full bg-[var(--accent)] px-4 text-sm font-semibold text-white"
-                >
-                  开始
-                </Press>
-              </div>
+                <span className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--text)]">
+                  今日待复习 <strong className="text-[var(--warm)]">{dueCount}</strong> 个单词
+                </span>
+                <span className="shrink-0 text-xs font-semibold text-[var(--warm)]">开始 →</span>
+              </button>
             )}
 
             {home.isPending && <p className="py-12 text-center text-[var(--dim)]">加载中…</p>}
             {home.isError && <p className="py-12 text-center text-[var(--dim)]">加载失败，请重新打开</p>}
 
             {home.data && totalWords === 0 && photos.length === 0 && !pending && (
-              <div className="py-14 text-center">
-                <p className="text-lg font-medium text-[var(--text)]">还没有韩语贴纸</p>
-                <p className="mx-auto mt-2 max-w-xs leading-relaxed text-[var(--dim)]">
-                  拍一张眼前的书桌、零食或招牌，AI 会把每个物品裁成独立的韩语贴纸卡，点卡片就能翻面听发音、看汉字词拆解。
+              <div className="py-20 text-center">
+                <p className="date-serif text-2xl font-medium text-[var(--text)]">拍下身边的第一个物品</p>
+                <p className="mx-auto mt-2.5 max-w-xs text-sm leading-relaxed text-[var(--dim)]">
+                  点底部彩色快门拍下眼前的物品，它会变成一张干净的韩语贴纸，随时点开听发音、看例句。
                 </p>
               </div>
             )}
 
             {(recentWords.length > 0 || photos.length > 0) && (
-              <div className="mt-6">
-                <div className="mb-3.5 flex items-center justify-between gap-3">
-                  <h2 className="text-xl font-bold tracking-tight text-[var(--text)]">
-                    {homeView === "stickers" ? "我的贴纸" : "原图相册"}
-                  </h2>
-                  <Segmented
-                    variant="small"
-                    ariaLabel="首页展示切换"
-                    value={homeView}
-                    onChange={setHomeView}
-                    options={[
-                      { value: "stickers", label: "贴纸墙" },
-                      { value: "album", label: `原图 ${photos.length}` },
-                    ]}
-                  />
-                </div>
-
+              <div className="mt-6 pb-16">
                 {homeView === "stickers" ? (
-                  recentWords.length > 0 ? (
-                    <>
-                      <div className="grid grid-cols-2 gap-3.5">
-                        {recentWords.map((w, i) => (
-                          <StickerCard
-                            key={w.id}
-                            word={w}
-                            index={i}
-                            speed={speed}
-                            onDetail={(word) => openWord(word, null)}
-                          />
-                        ))}
-                      </div>
+                  dateGroups.length > 0 ? (
+                    <div className="space-y-9">
+                      {dateGroups.map((group) => (
+                        <section key={group.key}>
+                          <header className="mb-5 px-1">
+                            <h2 className="date-serif text-[28px] font-medium leading-tight tracking-tight text-[var(--text)]">
+                              {group.label}
+                            </h2>
+                            <p className="mt-0.5 text-xs text-[var(--dim)]">{group.words.length} 个单词</p>
+                          </header>
+                          <div className="grid grid-cols-2 gap-x-5 gap-y-8">
+                            {group.words.map((w, i) => (
+                              <StickerTile
+                                key={w.id}
+                                word={w}
+                                index={i}
+                                speed={speed}
+                                onSelect={(word) => openWord(word, null, group.words)}
+                              />
+                            ))}
+                          </div>
+                        </section>
+                      ))}
                       {totalWords > recentWords.length && (
                         <Press
                           onClick={() => setTab("library")}
-                          className="glass-plain mt-5 flex h-11 w-full items-center justify-center rounded-full bg-[var(--surface)] text-sm font-medium text-[var(--accent)]"
+                          className="glass-plain flex h-11 w-full items-center justify-center rounded-full bg-[var(--surface)] text-sm font-medium text-[var(--text)]"
                         >
                           查看全部 {totalWords} 个词 →
                         </Press>
                       )}
-                    </>
+                    </div>
                   ) : (
-                    <p className="py-10 text-center text-sm text-[var(--dim)]">还没有收集到贴纸，拍一张试试</p>
+                    <p className="py-10 text-center text-sm text-[var(--dim)]">还没有收集到贴纸，点下方快门拍一张试试</p>
                   )
                 ) : photos.length > 0 ? (
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-2 gap-3.5">
                     {photos.map((p) => (
                       <button
                         key={p.id}
@@ -2822,6 +2943,25 @@ export function App() {
                 ) : (
                   <p className="py-10 text-center text-sm text-[var(--dim)]">暂无原图照片</p>
                 )}
+              </div>
+            )}
+
+            {/* Floating CapWords-style circular capture shutter above the bottom nav */}
+            {!pending && (
+              <div
+                className="pointer-events-none fixed inset-x-0 z-30 flex justify-center"
+                style={{ bottom: "calc(env(safe-area-inset-bottom, 0px) + 5.75rem)" }}
+              >
+                <button
+                  type="button"
+                  aria-label="拍照识物"
+                  onClick={() => cameraRef.current?.click()}
+                  className="shutter-btn pointer-events-auto flex h-16 w-16 items-center justify-center rounded-full transition-transform active:scale-90"
+                >
+                  <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--surface)] text-[var(--text)]">
+                    <Camera size={24} strokeWidth={2.1} />
+                  </span>
+                </button>
               </div>
             )}
           </div>
@@ -2881,9 +3021,14 @@ export function App() {
         <WordSheet
           key={sheetWord.id}
           word={sheetWord}
+          siblings={activeSiblings}
           photoContextId={selectedPhotoContextId}
           speed={speed}
           setSpeed={setSpeed}
+          onSelectWord={(next) => {
+            setWordSnapshot(next);
+            setSelectedWordId(next.id);
+          }}
           onClose={() => setSelectedWordId(null)}
         />
       )}

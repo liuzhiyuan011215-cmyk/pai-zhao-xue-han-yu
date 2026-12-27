@@ -41,6 +41,8 @@ const wordOut = z.object({
   photoUrl: z.string().nullable(),
   photoWidth: z.number().nullable(),
   photoHeight: z.number().nullable(),
+  // Transparent PNG cutout sticker URL when generated via Muse's cutout model.
+  stickerUrl: z.string().nullable(),
   // How many photos this word is anchored on. >1 means the same object was
   // photographed again — still one word, one review schedule.
   photoCount: z.number(),
@@ -82,6 +84,7 @@ function toWordOut(
   photo: PhotoMeta | null,
   photoCount: number,
   now: number,
+  stickerUrl: string | null = null,
 ) {
   const preview = scheduleAllGrades(row, now);
   return {
@@ -116,8 +119,22 @@ function toWordOut(
     photoUrl: photo?.url ?? null,
     photoWidth: photo?.width ?? null,
     photoHeight: photo?.height ?? null,
+    stickerUrl,
     photoCount,
   };
+}
+
+async function stickerUrlsFor(ctx: Ctx, rows: WordRow[]): Promise<Map<number, string>> {
+  const map = new Map<number, string>();
+  const withSticker = rows.filter((r) => Boolean(r.stickerBlobKey));
+  if (withSticker.length === 0) return map;
+  await Promise.all(
+    withSticker.map(async (r) => {
+      const url = await ctx.blobs.getUrl(r.stickerBlobKey).catch(() => null);
+      if (url) map.set(r.id, url);
+    }),
+  );
+  return map;
 }
 
 // Anchor context for a set of words: each word's most recent anchor (the
@@ -159,6 +176,7 @@ function wordOutWithAnchor(
   row: WordRow,
   ctxAnchors: Awaited<ReturnType<typeof anchorContext>>,
   now: number,
+  stickers?: Map<number, string>,
 ) {
   const anchor = ctxAnchors.latestByWord.get(row.id) ?? null;
   return toWordOut(
@@ -167,6 +185,7 @@ function wordOutWithAnchor(
     anchor ? (ctxAnchors.photoById.get(anchor.photoId) ?? null) : null,
     ctxAnchors.countByWord.get(row.id) ?? 0,
     now,
+    stickers?.get(row.id) ?? null,
   );
 }
 
@@ -286,7 +305,7 @@ export const Actions = {
             masteredCount: sql<number>`COALESCE(SUM(CASE WHEN ${schema.words.stage} >= ${MASTERED_STAGE} THEN 1 ELSE 0 END), 0)`,
           })
           .from(schema.words),
-        db.select().from(schema.words).orderBy(desc(schema.words.id)).limit(24),
+        db.select().from(schema.words).orderBy(desc(schema.words.id)).limit(60),
         db
           .select()
           .from(schema.words)
@@ -305,12 +324,16 @@ export const Actions = {
           createdAt: p.createdAt.toISOString(),
         })),
       );
-      const previewIds = [...new Set([...recentRows.map((r) => r.id), ...dueRows.map((r) => r.id)])];
-      const anchors = await anchorContext(ctx, previewIds);
+      const previewRows = [...recentRows, ...dueRows];
+      const previewIds = [...new Set(previewRows.map((r) => r.id))];
+      const [anchors, stickers] = await Promise.all([
+        anchorContext(ctx, previewIds),
+        stickerUrlsFor(ctx, previewRows),
+      ]);
       return {
         photos,
-        recentWords: recentRows.map((r) => wordOutWithAnchor(r, anchors, now)),
-        duePreview: dueRows.map((r) => wordOutWithAnchor(r, anchors, now)),
+        recentWords: recentRows.map((r) => wordOutWithAnchor(r, anchors, now, stickers)),
+        duePreview: dueRows.map((r) => wordOutWithAnchor(r, anchors, now, stickers)),
         totalWords: Number(stats?.totalWords ?? 0),
         dueCount: Number(stats?.dueCount ?? 0),
         masteredCount: Number(stats?.masteredCount ?? 0),
@@ -363,6 +386,7 @@ export const Actions = {
               .groupBy(schema.wordAnchors.wordId)
           : [];
       const countByWord = new Map(allAnchors.map((a) => [a.wordId, Number(a.count)]));
+      const stickers = await stickerUrlsFor(ctx, rows);
       return {
         photo: {
           id: photo.id,
@@ -373,7 +397,9 @@ export const Actions = {
         },
         words: anchors.flatMap((a) => {
           const row = rowById.get(a.wordId);
-          return row ? [toWordOut(row, a, photoMeta, countByWord.get(row.id) ?? 1, now)] : [];
+          return row
+            ? [toWordOut(row, a, photoMeta, countByWord.get(row.id) ?? 1, now, stickers.get(row.id) ?? null)]
+            : [];
         }),
       };
     },
@@ -584,7 +610,10 @@ export const Actions = {
         .select({ count: sql<number>`count(*)` })
         .from(schema.wordAnchors)
         .where(eq(schema.wordAnchors.wordId, row.id));
-      const url = await ctx.blobs.getUrl(photo.blobKey);
+      const [url, stickerUrl] = await Promise.all([
+        ctx.blobs.getUrl(photo.blobKey),
+        row.stickerBlobKey ? ctx.blobs.getUrl(row.stickerBlobKey).catch(() => null) : Promise.resolve(null),
+      ]);
       ctx.invalidateQueries();
       return {
         ok: true,
@@ -594,6 +623,7 @@ export const Actions = {
           { url, width: photo.width, height: photo.height },
           Number(countRow?.count ?? 1),
           now.getTime(),
+          stickerUrl,
         ),
         isNew,
         error: null,
@@ -636,9 +666,12 @@ export const Actions = {
               r.etymology.toLowerCase().includes(q),
           )
         : rows;
-      const anchors = await anchorContext(ctx, filtered.map((r) => r.id));
+      const [anchors, stickers] = await Promise.all([
+        anchorContext(ctx, filtered.map((r) => r.id)),
+        stickerUrlsFor(ctx, filtered),
+      ]);
       return {
-        words: filtered.map((r) => wordOutWithAnchor(r, anchors, now)),
+        words: filtered.map((r) => wordOutWithAnchor(r, anchors, now, stickers)),
       };
     },
   }),
@@ -661,9 +694,12 @@ export const Actions = {
         .where(sql`${schema.words.nextReviewAt} > ${now.getTime()}`)
         .orderBy(asc(schema.words.nextReviewAt))
         .limit(1);
-      const anchors = await anchorContext(ctx, due.map((r) => r.id));
+      const [anchors, stickers] = await Promise.all([
+        anchorContext(ctx, due.map((r) => r.id)),
+        stickerUrlsFor(ctx, due),
+      ]);
       return {
-        words: due.map((r) => wordOutWithAnchor(r, anchors, now.getTime())),
+        words: due.map((r) => wordOutWithAnchor(r, anchors, now.getTime(), stickers)),
         nextDueAt: upcoming ? upcoming.nextReviewAt.toISOString() : null,
       };
     },
@@ -862,8 +898,12 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const [word] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
       await db.delete(schema.wordAnchors).where(eq(schema.wordAnchors.wordId, args.wordId));
       await db.delete(schema.words).where(eq(schema.words.id, args.wordId));
+      if (word?.stickerBlobKey) {
+        await ctx.blobs.delete(word.stickerBlobKey).catch(() => undefined);
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -892,7 +932,16 @@ export const Actions = {
         const stillAnchored = new Set(remaining.map((a) => a.wordId));
         const orphanIds = candidateIds.filter((id) => !stillAnchored.has(id));
         if (orphanIds.length > 0) {
+          const orphanWords = await db
+            .select({ stickerBlobKey: schema.words.stickerBlobKey })
+            .from(schema.words)
+            .where(inArray(schema.words.id, orphanIds));
           await db.delete(schema.words).where(inArray(schema.words.id, orphanIds));
+          await Promise.all(
+            orphanWords
+              .filter((w) => Boolean(w.stickerBlobKey))
+              .map((w) => ctx.blobs.delete(w.stickerBlobKey).catch(() => undefined)),
+          );
         }
       }
       await db.delete(schema.photos).where(eq(schema.photos.id, args.photoId));
