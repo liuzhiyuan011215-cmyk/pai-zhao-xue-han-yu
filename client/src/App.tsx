@@ -54,9 +54,9 @@ type LibraryFilter = "all" | "due" | "mastered";
 const MASTERED_STAGE = 5;
 const PENDING_STORAGE_KEY = "pzxhy-pending-v1";
 const ANALYZE_STAGES = [
-  "正在上传并识别画面物品…",
-  "正在拆分汉字词、音变与高频搭配…",
-  "正在生成生活例句并钉上标签…",
+  "正在框选画面里的物品…",
+  "正在识别韩语词与汉字词源…",
+  "正在生成贴纸与生活例句…",
 ];
 
 // ---------- pure helpers ----------
@@ -1343,6 +1343,150 @@ function AnchorThumb({
   );
 }
 
+/** CapWords-style four-color segmented floating ring (capture button & scanning indicator). */
+function CapRing({ size = 64, fast = false }: { size?: number; fast?: boolean }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 64 64"
+      fill="none"
+      aria-hidden="true"
+      className={fast ? "ring-orbit-fast" : "ring-orbit"}
+    >
+      <circle cx="32" cy="32" r="27" stroke="#d08be8" strokeWidth="4.5" strokeLinecap="round" strokeDasharray="34 136" strokeDashoffset="0" />
+      <circle cx="32" cy="32" r="27" stroke="#f4c84c" strokeWidth="4.5" strokeLinecap="round" strokeDasharray="34 136" strokeDashoffset="-42.5" />
+      <circle cx="32" cy="32" r="27" stroke="#6bd39b" strokeWidth="4.5" strokeLinecap="round" strokeDasharray="34 136" strokeDashoffset="-85" />
+      <circle cx="32" cy="32" r="27" stroke="#78aef8" strokeWidth="4.5" strokeLinecap="round" strokeDasharray="34 136" strokeDashoffset="-127.5" />
+    </svg>
+  );
+}
+
+/**
+ * Fullscreen CapWords-style viewfinder scanning overlay shown while a newly
+ * captured photo is being analyzed — corner brackets, sweeping light beam, and
+ * orbiting four-color ring instead of a boxed spinner.
+ */
+function CaptureScanOverlay({
+  previewUrl,
+  isPending,
+  stageText,
+  errorText,
+  onRetry,
+  onCancel,
+}: {
+  previewUrl: string;
+  isPending: boolean;
+  stageText: string;
+  errorText: string;
+  onRetry: () => void;
+  onCancel: () => void;
+}) {
+  const todayLabel = fmtEditorialDate(new Date().toISOString());
+  return (
+    <div
+      className="fixed inset-0 z-50 flex flex-col bg-black text-white"
+      role="dialog"
+      aria-modal="true"
+      aria-label="正在识别物品"
+    >
+      <img
+        src={previewUrl}
+        alt="正在识别的照片"
+        className="absolute inset-0 h-full w-full object-cover opacity-85"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          background:
+            "radial-gradient(circle at 50% 44%, rgba(0,0,0,0.06) 18%, rgba(0,0,0,0.68) 82%)",
+        }}
+      />
+
+      {/* Top bar: serif date + cancel */}
+      <div
+        className="relative z-10 mx-auto flex w-full max-w-lg items-center justify-between px-5 pb-2"
+        style={{ paddingTop: "calc(env(safe-area-inset-top, 0px) + 0.9rem)" }}
+      >
+        <span className="date-serif text-[22px] font-medium text-white/95 drop-shadow">
+          {todayLabel}
+        </span>
+        <button
+          type="button"
+          onClick={onCancel}
+          aria-label="取消识别"
+          className="flex h-9 min-h-0 items-center rounded-full bg-black/35 px-3.5 text-xs font-medium text-white/90 backdrop-blur-md active:scale-95"
+        >
+          取消
+        </button>
+      </div>
+
+      {/* Center CapWords viewfinder brackets + sweeping light beam */}
+      <div className="relative z-10 flex flex-1 items-center justify-center px-8">
+        <div className={`relative aspect-square w-full max-w-[280px] overflow-hidden rounded-[28px] ${isPending ? "bracket-breathe" : ""}`}>
+          <span aria-hidden="true" className="absolute left-0 top-0 h-9 w-9 rounded-tl-[22px] border-l-[3.5px] border-t-[3.5px] border-white/90" />
+          <span aria-hidden="true" className="absolute right-0 top-0 h-9 w-9 rounded-tr-[22px] border-r-[3.5px] border-t-[3.5px] border-white/90" />
+          <span aria-hidden="true" className="absolute bottom-0 left-0 h-9 w-9 rounded-bl-[22px] border-b-[3.5px] border-l-[3.5px] border-white/90" />
+          <span aria-hidden="true" className="absolute bottom-0 right-0 h-9 w-9 rounded-br-[22px] border-b-[3.5px] border-r-[3.5px] border-white/90" />
+          {isPending && (
+            <div className="pointer-events-none absolute inset-x-3 inset-y-4 overflow-hidden">
+              <div className="scan-beam h-full w-full">
+                <div
+                  className="h-14 w-full rounded-full"
+                  style={{
+                    background:
+                      "linear-gradient(180deg, rgba(255,255,255,0) 0%, rgba(255,244,214,0.48) 50%, rgba(255,255,255,0) 100%)",
+                  }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom status: orbiting 4-color CapWords ring or retry actions */}
+      <div
+        className="relative z-10 mx-auto flex w-full max-w-lg flex-col items-center px-6 text-center"
+        style={{ paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 2.2rem)" }}
+      >
+        {isPending ? (
+          <>
+            <div className="relative flex h-16 w-16 items-center justify-center rounded-full bg-white/15 backdrop-blur-md">
+              <CapRing size={58} fast />
+              <Camera size={22} className="absolute text-white/95" />
+            </div>
+            <p className="mt-4 text-[15px] font-medium text-white drop-shadow">{stageText}</p>
+            <p className="mt-1 text-xs text-white/70">正在制作独立韩语贴纸…</p>
+          </>
+        ) : (
+          <>
+            <p role="alert" className="max-w-xs text-sm font-medium text-white drop-shadow">
+              {errorText || "识别没有成功，再试一次吧"}
+            </p>
+            <div className="mt-5 flex items-center gap-6">
+              <Press
+                onClick={onCancel}
+                ariaLabel="放弃这张照片"
+                className="flex h-14 w-14 items-center justify-center rounded-full bg-white/20 text-white backdrop-blur-md"
+              >
+                <X size={24} />
+              </Press>
+              <Press
+                onClick={onRetry}
+                ariaLabel="重试识别"
+                className="flex h-16 items-center gap-2 rounded-full bg-white px-7 text-base font-semibold text-[#1c222e] shadow-lg"
+              >
+                <RotateCcw size={18} /> 重试识别
+              </Press>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** Animated warm-orange sound wave icon matching CapWords ("Dish Soap ((( "). */
 function SoundWaveIcon({ active, size = 20 }: { active: boolean; size?: number }) {
   return (
@@ -1509,6 +1653,7 @@ function WordSheet({
   revealPosition,
   onKeepReveal,
   onDiscardReveal,
+  onRetakeReveal,
   onOpenOriginalPhoto,
   speed,
   setSpeed,
@@ -1522,6 +1667,7 @@ function WordSheet({
   revealPosition?: { current: number; total: number } | null;
   onKeepReveal?: () => void;
   onDiscardReveal?: () => void;
+  onRetakeReveal?: () => void;
   onOpenOriginalPhoto?: () => void;
   speed: number;
   setSpeed: (s: number) => void;
@@ -1784,11 +1930,11 @@ function WordSheet({
                   <span
                     key={`halo-${pokeTick}`}
                     aria-hidden="true"
-                    className={`sticker-glow pointer-events-none absolute inset-0 rounded-full ${pokeTick > 0 ? "glow-burst" : ""}`}
+                    className={`sticker-glow pointer-events-none absolute inset-0 rounded-full ${pokeTick > 0 ? "glow-burst" : "halo-bloom"}`}
                   />
                   <span
                     key={`hero-${pokeTick}`}
-                    className={`relative flex h-56 w-56 items-center justify-center ${boingClass}`}
+                    className={`relative flex h-56 w-56 items-center justify-center ${pokeTick > 0 ? boingClass : "sticker-pop-in"}`}
                   >
                     {word.stickerUrl ? (
                       <img
@@ -1845,47 +1991,77 @@ function WordSheet({
                 </p>
               </div>
 
-              {/* Signature twin circular action buttons matching CapWords video */}
-              <div className="mt-6 flex items-center justify-center gap-10">
-                {revealMode ? (
-                  <>
-                    <Press
-                      ariaLabel="不要这张贴纸"
-                      disabled={unpin.isPending}
-                      onClick={() => unpin.mutate(true)}
-                      className="flex h-16 w-16 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--dim)] shadow-md"
-                    >
-                      <X size={26} strokeWidth={2.2} />
-                    </Press>
-                    <Press
-                      ariaLabel={
-                        revealPosition && revealPosition.current < revealPosition.total
-                          ? "收下贴纸，看下一张"
-                          : "收下全部贴纸"
-                      }
-                      onClick={() => onKeepReveal?.()}
-                      className="flex h-16 w-16 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--warm)] shadow-md"
-                    >
-                      <Check size={28} strokeWidth={2.6} />
-                    </Press>
-                  </>
-                ) : (
-                  <>
-                    <Press
-                      ariaLabel="查看例句与跟读"
-                      onClick={() => detailsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
-                      className="flex h-14 items-center gap-1.5 rounded-full bg-[var(--surface)] px-5 text-sm font-semibold text-[var(--text)] shadow-sm"
-                    >
-                      <BookOpen size={16} className="text-[var(--warm)]" /> 例句 · 词源
-                    </Press>
-                    <Press
-                      ariaLabel="收好返回"
-                      onClick={onClose}
-                      className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--warm)] shadow-sm"
-                    >
-                      <Check size={24} strokeWidth={2.6} />
-                    </Press>
-                  </>
+              {/* Signature circular action buttons matching CapWords video */}
+              <div className="mt-6 flex flex-col items-center">
+                <div className="flex items-center justify-center gap-7">
+                  {revealMode ? (
+                    <>
+                      <Press
+                        ariaLabel="重拍一张"
+                        onClick={() => onRetakeReveal?.()}
+                        className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--dim)] shadow-md"
+                      >
+                        <RotateCcw size={21} strokeWidth={2.2} />
+                      </Press>
+                      <Press
+                        ariaLabel={
+                          revealPosition && revealPosition.current < revealPosition.total
+                            ? "收下贴纸，看下一张"
+                            : "收下全部贴纸"
+                        }
+                        onClick={() => onKeepReveal?.()}
+                        className="flex h-[72px] w-[72px] items-center justify-center rounded-full bg-[var(--surface)] text-[var(--warm)] shadow-lg"
+                      >
+                        <Check size={31} strokeWidth={2.8} />
+                      </Press>
+                      <Press
+                        ariaLabel="不要这张贴纸"
+                        disabled={unpin.isPending}
+                        onClick={() => unpin.mutate(true)}
+                        className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--dim)] shadow-md"
+                      >
+                        <X size={24} strokeWidth={2.2} />
+                      </Press>
+                    </>
+                  ) : (
+                    <>
+                      <Press
+                        ariaLabel="查看例句与跟读"
+                        onClick={() => detailsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                        className="flex h-14 items-center gap-1.5 rounded-full bg-[var(--surface)] px-5 text-sm font-semibold text-[var(--text)] shadow-sm"
+                      >
+                        <BookOpen size={16} className="text-[var(--warm)]" /> 例句 · 词源
+                      </Press>
+                      <Press
+                        ariaLabel="收好返回"
+                        onClick={onClose}
+                        className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--warm)] shadow-sm"
+                      >
+                        <Check size={24} strokeWidth={2.6} />
+                      </Press>
+                    </>
+                  )}
+                </div>
+                {revealMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForm({
+                        korean: word.korean,
+                        chinese: word.chinese,
+                        pronunciation: word.pronunciation,
+                        etymology: word.etymology,
+                        collocations: word.collocations,
+                        romanization: word.romanization,
+                        exampleKo: word.exampleKo,
+                        exampleZh: word.exampleZh,
+                      });
+                      setEditing(true);
+                    }}
+                    className="mt-4 inline-flex min-h-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs text-[var(--dim)] opacity-80 active:opacity-100"
+                  >
+                    <Pencil size={12} /> 和你知道的物品名称不一样？点此调整
+                  </button>
                 )}
               </div>
             </section>
@@ -3141,43 +3317,21 @@ export function App() {
             <input ref={albumRef} type="file" accept="image/*" aria-label="从相册选照片" className="hidden" onChange={handleFile} />
 
             {pending ? (
-              <div className="relative mt-4 overflow-hidden rounded-[24px] bg-black">
-                <img src={pending.previewUrl} alt="正在识别的照片" className="block max-h-[55dvh] w-full object-contain opacity-70" />
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-white">
-                  {analyze.isPending ? (
-                    <>
-                      <Loader2 size={36} className="animate-spin" />
-                      <p className="text-base font-medium">{ANALYZE_STAGES[analyzeStep] ?? ANALYZE_STAGES[0]}</p>
-                      <p className="text-sm opacity-80">大约需要 20 秒</p>
-                    </>
-                  ) : (
-                    <>
-                      <p role="alert" className="max-w-xs px-4 text-center text-base font-medium">{uploadError}</p>
-                      <div className="flex gap-2">
-                        <Press
-                          onClick={() => {
-                            setUploadError("");
-                            analyze.mutate(pending);
-                          }}
-                          className="flex h-10 items-center gap-2 rounded-full bg-white px-5 font-semibold text-black"
-                        >
-                          <RotateCcw size={16} /> 重试识别
-                        </Press>
-                        <Press
-                          onClick={() => {
-                            savePendingToStorage(null);
-                            setPending(null);
-                            setUploadError("");
-                          }}
-                          className="flex h-10 items-center rounded-full border border-white/60 px-5 text-white"
-                        >
-                          放弃
-                        </Press>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </div>
+              <CaptureScanOverlay
+                previewUrl={pending.previewUrl}
+                isPending={analyze.isPending}
+                stageText={ANALYZE_STAGES[analyzeStep] ?? ANALYZE_STAGES[0]}
+                errorText={uploadError}
+                onRetry={() => {
+                  setUploadError("");
+                  analyze.mutate(pending);
+                }}
+                onCancel={() => {
+                  savePendingToStorage(null);
+                  setPending(null);
+                  setUploadError("");
+                }}
+              />
             ) : (
               uploadError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{uploadError}</p>
             )}
@@ -3285,7 +3439,7 @@ export function App() {
               </div>
             )}
 
-            {/* Floating CapWords-style circular capture shutter above the bottom nav */}
+            {/* Floating CapWords-style four-color orbiting shutter above the bottom nav */}
             {!pending && (
               <div
                 className="pointer-events-none fixed inset-x-0 z-30 flex justify-center"
@@ -3295,11 +3449,10 @@ export function App() {
                   type="button"
                   aria-label="拍照识物"
                   onClick={() => cameraRef.current?.click()}
-                  className="shutter-btn pointer-events-auto flex h-16 w-16 items-center justify-center rounded-full transition-transform active:scale-90"
+                  className="pointer-events-auto relative flex h-[70px] w-[70px] items-center justify-center rounded-full bg-[var(--surface)] shadow-[0_10px_28px_rgba(20,24,38,0.18)] transition-transform active:scale-90"
                 >
-                  <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--surface)] text-[var(--text)]">
-                    <Camera size={24} strokeWidth={2.1} />
-                  </span>
+                  <CapRing size={66} />
+                  <Camera size={24} strokeWidth={2.1} className="absolute text-[var(--text)]" />
                 </button>
               </div>
             )}
@@ -3366,6 +3519,10 @@ export function App() {
           revealPosition={{ current: revealQueue.index + 1, total: revealQueue.words.length }}
           onKeepReveal={() => advanceReveal(revealWord.id)}
           onDiscardReveal={() => advanceReveal(revealWord.id)}
+          onRetakeReveal={() => {
+            setRevealQueue(null);
+            cameraRef.current?.click();
+          }}
           onOpenOriginalPhoto={() => {
             const targetId = revealQueue.photoId;
             setRevealQueue(null);
