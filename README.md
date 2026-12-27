@@ -1,13 +1,9 @@
-# Muse 拍照背单词
+# 拍照学韩语 (pai-zhao-xue-han-yu)
 
-<p align="center">
-  <b>简体中文</b> · <a href="./README.ko.md">한국어</a> · <a href="./README.en.md">English</a>
-</p>
+Muse web artifact（TypeScript Space）的源码快照，导出于 2026-12-27，供外部模型审阅/改进后回灌。
 
-> 基于 Muse Space（TypeScript Web Artifact）打造的 CapWords 风格拍照识物背韩语应用（原名「拍照学韩语」）。
-
-拍下生活中的日常物品，AI 自动识别实物、生成透明去背景的独立物体贴纸，并配齐韩语单词、音变读音、中文释义、汉字词/词源拆解、常用搭配、罗马音和 TOPIK 3–5 级口语例句。支持服务端韩语 TTS 发音（4 路并发预热 + 本地缓存）、贴纸 Q 弹连点发声、例句点词朗读至下个标点、前端录音跟读对比、点图补标、**Anki 开源 FSRS-5** 动态间隔复习与 Anki TSV 导出。
-
+拍照上传生活照片，AI 识别实物并钉上韩语标签（韩语词 + 音变读音 + 中文意思 + 汉字词/词源拆解 + 常用搭配 + 罗马音 + 例句），
+支持服务端 TTS 发音播放、例句点词念到下个标点、前端录音跟读对比、点图补标、Anki 开源 FSRS-5 动态间隔复习与 Anki TSV 导出。
 同一个韩语词全局只存一条：重复拍到同一物件只新增照片锚点，不重复建词、不重复排复习。
 
 ## 贴纸原理（重要）
@@ -68,10 +64,6 @@ node tools/legacy-migrations.mjs /path/to/export.sqlite /path/to/new-drizzle-cop
 ### 验证
 
 装有项目原有 Drizzle 和 Zod 的环境可运行 `node --test tests/*.test.mjs`。测试用内存数据库和临时样本，模拟平台模型与文件服务。正式构建、审计及 iOS 触控和声音验收仍在 Muse 内完成。
-
-## 开源协议
-
-本项目基于 [MIT License](./LICENSE) 开源。
 
 ## 不包含的内容
 
