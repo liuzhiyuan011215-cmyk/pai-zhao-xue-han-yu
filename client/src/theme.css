@@ -112,6 +112,18 @@
     0 4px 14px rgba(0, 0, 0, 0.06);
 }
 
+/* Crisp frosted pill over photos: legible on both bright and dark areas
+   without spawning a heavy WebGL2 context for every single tag. */
+.photo-pill {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(14px) saturate(1.8);
+  -webkit-backdrop-filter: blur(14px) saturate(1.8);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 0.5px rgba(0, 0, 0, 0.14),
+    0 4px 14px rgba(0, 0, 0, 0.24);
+}
+
 @keyframes pulse-dot {
   0%, 100% { transform: scale(1); opacity: 1; }
   50% { transform: scale(1.5); opacity: 0.6; }

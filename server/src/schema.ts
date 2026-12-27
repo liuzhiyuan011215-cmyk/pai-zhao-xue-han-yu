@@ -20,6 +20,12 @@ export const words = sqliteTable("words", {
   koreanKey: text("korean_key").notNull().unique(),
   chinese: text("chinese").notNull(),
   romanization: text("romanization").notNull(),
+  // Actual spoken pronunciation when sound-change rules apply (e.g. 책상 → 책쌍).
+  pronunciation: text("pronunciation").notNull().default(""),
+  // Hanja breakdown or origin (e.g. 冷(냉) 藏(장) 庫(고) / 固有词 / 外来词 ← monitor).
+  etymology: text("etymology").notNull().default(""),
+  // Newline-separated "ko|zh" high-frequency collocations.
+  collocations: text("collocations").notNull().default(""),
   exampleKo: text("example_ko").notNull(),
   exampleZh: text("example_zh").notNull(),
   // SRS stage: index into INTERVAL_DAYS; stage 5 = mastered (30d+)

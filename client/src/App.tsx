@@ -1,10 +1,12 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type ChangeEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
@@ -16,12 +18,18 @@ import {
   Camera,
   Check,
   ChevronLeft,
+  Crosshair,
+  Download,
+  Eye,
   ImagePlus,
   Loader2,
+  Mic,
   Pencil,
+  Play,
   Plus,
   RotateCcw,
   Search,
+  Square,
   Trash2,
   Volume2,
   X,
@@ -39,6 +47,148 @@ setFailureNoticeText((_error, message) =>
 type Word = ApiResponse<typeof api, "listWords">["words"][number];
 type PhotoMeta = ApiResponse<typeof api, "getHome">["photos"][number];
 type Tab = "photos" | "review" | "library";
+type LibraryFilter = "all" | "due" | "mastered";
+
+const MASTERED_STAGE = 5;
+const PENDING_STORAGE_KEY = "pzxhy-pending-v1";
+const ANALYZE_STAGES = [
+  "正在上传并识别画面物品…",
+  "正在拆分汉字词、音变与高频搭配…",
+  "正在生成生活例句并钉上标签…",
+];
+
+// ---------- pure helpers ----------
+
+function parseCollocations(raw: string): { ko: string; zh: string }[] {
+  if (!raw.trim()) return [];
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const idx = line.indexOf("|");
+      if (idx === -1) return { ko: line, zh: "" };
+      return { ko: line.slice(0, idx).trim(), zh: line.slice(idx + 1).trim() };
+    })
+    .filter((item) => item.ko.length > 0);
+}
+
+/**
+ * Slices an example sentence from `startIndex` up to and including the next
+ * punctuation token (comma / period / question / exclamation), matching the
+ * tap-a-word-to-next-punctuation reading habit.
+ */
+function sliceToPunctuation(tokens: string[], startIndex: number): { endIndex: number; text: string } {
+  const punct = /[,.;:?!，。；：？！…]["'”’)\]]*$/;
+  let endIndex = tokens.length - 1;
+  for (let i = startIndex; i < tokens.length; i++) {
+    if (punct.test(tokens[i] ?? "")) {
+      endIndex = i;
+      break;
+    }
+  }
+  return { endIndex, text: tokens.slice(startIndex, endIndex + 1).join(" ") };
+}
+
+type PlacedLabel = {
+  word: Word;
+  ax: number;
+  ay: number;
+  lx: number;
+  ly: number;
+  shifted: boolean;
+};
+
+/**
+ * Light 2D label repulsion in percentage coordinates so pills near adjacent
+ * objects never stack on top of each other and remain tappable.
+ */
+function layoutLabels(words: Word[]): PlacedLabel[] {
+  const items = words
+    .filter((w) => w.x != null && w.y != null)
+    .map((word) => {
+      const ax = Math.min(96, Math.max(4, word.x ?? 50));
+      const ay = Math.min(96, Math.max(4, word.y ?? 50));
+      const halfW = Math.min(18, Math.max(9, word.korean.length * 2.1 + 5));
+      const halfH = 5.2;
+      return {
+        word,
+        ax,
+        ay,
+        lx: Math.min(100 - halfW, Math.max(halfW, ax)),
+        ly: Math.min(92, Math.max(8, ay)),
+        halfW,
+        halfH,
+      };
+    });
+
+  for (let iter = 0; iter < 18; iter++) {
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i];
+        const b = items[j];
+        if (!a || !b) continue;
+        const dx = b.lx - a.lx;
+        const dy = b.ly - a.ly;
+        const needX = a.halfW + b.halfW + 1.5;
+        const needY = a.halfH + b.halfH + 1.5;
+        const overlapX = needX - Math.abs(dx);
+        const overlapY = needY - Math.abs(dy);
+        if (overlapX > 0 && overlapY > 0) {
+          if (overlapY <= overlapX) {
+            const dir = dy === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dy);
+            const push = overlapY * 0.55;
+            a.ly -= dir * push;
+            b.ly += dir * push;
+          } else {
+            const dir = dx === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dx);
+            const push = overlapX * 0.55;
+            a.lx -= dir * push;
+            b.lx += dir * push;
+          }
+        }
+      }
+    }
+    for (const it of items) {
+      it.lx = Math.min(100 - it.halfW, Math.max(it.halfW, it.lx));
+      it.ly = Math.min(92, Math.max(8, it.ly));
+    }
+  }
+
+  return items.map((it) => ({
+    word: it.word,
+    ax: it.ax,
+    ay: it.ay,
+    lx: it.lx,
+    ly: it.ly,
+    shifted: Math.hypot(it.lx - it.ax, it.ly - it.ay) > 3.5,
+  }));
+}
+
+function buildAnkiTsv(words: Word[]): string {
+  const esc = (s: string) => s.replace(/[\t\r\n]+/g, " ").trim();
+  const header = ["韩语", "音变读音", "中文", "词源/汉字拆解", "常用搭配", "韩语例句", "例句翻译", "罗马音"].join("\t");
+  const rows = words.map((w) => {
+    const colls = parseCollocations(w.collocations)
+      .map((c) => (c.zh ? `${c.ko} (${c.zh})` : c.ko))
+      .join(" / ");
+    return [
+      w.korean,
+      w.pronunciation ? `[${w.pronunciation}]` : "",
+      w.chinese,
+      w.etymology,
+      colls,
+      w.exampleKo,
+      w.exampleZh,
+      w.romanization,
+    ]
+      .map(esc)
+      .join("\t");
+  });
+  // UTF-8 BOM keeps Chinese/Korean clean when opened directly in Excel, and
+  // TSV imports cleanly into Anki without extra quoting.
+  return `\uFEFF${header}\n${rows.join("\n")}\n`;
+}
 
 // ---------- spring motion ----------
 // Apple-style liquid motion, integrated as real damped springs:
@@ -160,7 +310,7 @@ function Press({
 
 /**
  * iOS segmented control: the selection is a glass lens that slides and
- * settles with a spring. Used for the floating tab bar and the speed toggle.
+ * settles with a spring. Used for the floating tab bar, filters, and speed toggle.
  */
 function Segmented<T extends string>({
   options,
@@ -333,7 +483,7 @@ function SearchField({
       <input
         {...FIELDS.listWords.query}
         aria-label="搜索单词"
-        placeholder="搜韩语 / 中文 / 罗马音"
+        placeholder="搜韩语 / 中文 / 汉字词 / 罗马音"
         className="min-h-0 min-w-0 flex-1 bg-transparent text-base text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -356,16 +506,15 @@ function SearchField({
 // ---------- speech ----------
 // Pronunciation audio is synthesized server-side by Muse's own TTS voice
 // for whoever opens the space; the phone's system voices are never used
-// (the user's phone has no Korean voice, so device TTS was silent). Audio
-// comes back as a cached MP3 URL, or inline when the viewer is read-only
-// and the cache can't be written — either way it plays.
+// (the user's phone has no Korean voice, so device TTS was silent).
 
 type SpeechStatus =
-  | { kind: "idle" }
-  | { kind: "loading" }
-  | { kind: "error"; message: string };
+  | { kind: "idle"; activeKey: null }
+  | { kind: "loading"; activeKey: string }
+  | { kind: "playing"; activeKey: string }
+  | { kind: "error"; activeKey: null; message: string };
 
-let speechStatus: SpeechStatus = { kind: "idle" };
+let speechStatus: SpeechStatus = { kind: "idle", activeKey: null };
 const speechListeners = new Set<() => void>();
 let speechErrorTimer: number | undefined;
 
@@ -374,7 +523,7 @@ function setSpeechStatus(next: SpeechStatus) {
   for (const listener of speechListeners) listener();
   window.clearTimeout(speechErrorTimer);
   if (next.kind === "error") {
-    speechErrorTimer = window.setTimeout(() => setSpeechStatus({ kind: "idle" }), 4000);
+    speechErrorTimer = window.setTimeout(() => setSpeechStatus({ kind: "idle", activeKey: null }), 4000);
   }
 }
 
@@ -431,11 +580,30 @@ function prefetchSpeech(text: string) {
 let speechAudio: HTMLAudioElement | null = null;
 let speechSeq = 0;
 
-function speak(text: string, rate: number) {
+function stopSpeech() {
+  speechSeq += 1;
+  if (speechAudio) speechAudio.pause();
+  if (speechStatus.kind !== "idle") setSpeechStatus({ kind: "idle", activeKey: null });
+}
+
+function speak(text: string, rate: number, activeKey?: string) {
   const t = text.trim();
   if (!t) return;
+  const key = activeKey ?? t;
+
+  // Tapping the currently playing speaker stops it.
+  if (speechStatus.kind === "playing" && speechStatus.activeKey === key && speechAudio && !speechAudio.paused) {
+    stopSpeech();
+    return;
+  }
+
   const seq = ++speechSeq;
-  if (!speechAudio) speechAudio = new Audio();
+  if (!speechAudio) {
+    speechAudio = new Audio();
+    speechAudio.onended = () => {
+      if (speechStatus.kind === "playing") setSpeechStatus({ kind: "idle", activeKey: null });
+    };
+  }
   const audio = speechAudio;
   audio.pause();
 
@@ -448,26 +616,29 @@ function speak(text: string, rate: number) {
   const cached = speechUrlCache.get(t);
   if (cached) {
     // Synchronous play inside the tap handler: iOS allows this.
-    setSpeechStatus({ kind: "idle" });
-    play(cached).catch(() =>
-      setSpeechStatus({ kind: "error", message: "播放失败，再点一次喇叭" }),
-    );
+    setSpeechStatus({ kind: "playing", activeKey: key });
+    play(cached).catch(() => {
+      if (seq === speechSeq) {
+        setSpeechStatus({ kind: "error", activeKey: null, message: "播放失败，再点一次喇叭" });
+      }
+    });
     return;
   }
 
-  setSpeechStatus({ kind: "loading" });
+  setSpeechStatus({ kind: "loading", activeKey: key });
   fetchSpeechUrl(t)
     .then(async (url) => {
       if (seq !== speechSeq) return;
       try {
         await play(url);
-        if (seq === speechSeq) setSpeechStatus({ kind: "idle" });
+        if (seq === speechSeq) setSpeechStatus({ kind: "playing", activeKey: key });
       } catch (err) {
         if (seq !== speechSeq) return;
         // iOS may refuse playback that starts after an async fetch; the
         // audio is cached now, so the next tap plays synchronously.
         setSpeechStatus({
           kind: "error",
+          activeKey: null,
           message:
             err instanceof DOMException && err.name === "NotAllowedError"
               ? "发音已生成，再点一次喇叭播放"
@@ -477,7 +648,7 @@ function speak(text: string, rate: number) {
     })
     .catch(() => {
       if (seq === speechSeq) {
-        setSpeechStatus({ kind: "error", message: "发音合成失败，检查网络后重试" });
+        setSpeechStatus({ kind: "error", activeKey: null, message: "发音合成失败，检查网络后重试" });
       }
     });
 }
@@ -486,38 +657,134 @@ function applySpeechRate(rate: number) {
   if (speechAudio && !speechAudio.paused) speechAudio.playbackRate = rate;
 }
 
-// ---------- image compression ----------
+// ---------- image compression & pin-mark helpers ----------
 
-async function compressImage(file: File): Promise<{
+type PendingPayload = {
   dataBase64: string;
   mimeType: string;
   width: number;
   height: number;
-  previewUrl: string;
-}> {
-  const bitmap = await createImageBitmap(file);
-  const maxSide = 1280;
-  const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
-  const width = Math.round(bitmap.width * scale);
-  const height = Math.round(bitmap.height * scale);
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("图片处理失败");
-  ctx.drawImage(bitmap, 0, 0, width, height);
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, "image/jpeg", 0.85),
-  );
-  if (!blob) throw new Error("图片处理失败");
-  const buf = new Uint8Array(await blob.arrayBuffer());
-  return {
-    dataBase64: bytesToBase64(buf),
-    mimeType: "image/jpeg",
-    width,
-    height,
-    previewUrl: URL.createObjectURL(blob),
-  };
+};
+
+type PendingUpload = PendingPayload & { previewUrl: string };
+
+function base64ToBlobUrl(dataBase64: string, mimeType: string): string {
+  const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
+  return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+}
+
+function savePendingToStorage(p: PendingPayload | null) {
+  try {
+    if (!p) sessionStorage.removeItem(PENDING_STORAGE_KEY);
+    else sessionStorage.setItem(PENDING_STORAGE_KEY, JSON.stringify(p));
+  } catch {
+    // Storage full or disabled; in-memory state still works.
+  }
+}
+
+function loadPendingFromStorage(): PendingUpload | null {
+  try {
+    const raw = sessionStorage.getItem(PENDING_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingPayload>;
+    if (!parsed.dataBase64 || !parsed.mimeType || !parsed.width || !parsed.height) return null;
+    return {
+      dataBase64: parsed.dataBase64,
+      mimeType: parsed.mimeType,
+      width: parsed.width,
+      height: parsed.height,
+      previewUrl: base64ToBlobUrl(parsed.dataBase64, parsed.mimeType),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function compressImage(file: File): Promise<PendingUpload> {
+  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+  try {
+    const maxSide = 1280;
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const width = Math.round(bitmap.width * scale);
+    const height = Math.round(bitmap.height * scale);
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("图片处理失败");
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.85),
+    );
+    if (!blob) throw new Error("图片处理失败");
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    return {
+      dataBase64: bytesToBase64(buf),
+      mimeType: "image/jpeg",
+      width,
+      height,
+      previewUrl: URL.createObjectURL(blob),
+    };
+  } finally {
+    bitmap.close();
+  }
+}
+
+/**
+ * Fetches an existing photo, draws a high-contrast target ring at (x%, y%),
+ * and encodes a JPEG so the vision model knows the exact object tapped.
+ */
+async function renderMarkedPhoto(
+  photoUrl: string,
+  xPct: number,
+  yPct: number,
+): Promise<{ dataBase64: string; mimeType: string }> {
+  const res = await fetch(photoUrl);
+  if (!res.ok) throw new Error("读取照片失败");
+  const blob = await res.blob();
+  const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
+  try {
+    const maxSide = 1280;
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const width = Math.round(bitmap.width * scale);
+    const height = Math.round(bitmap.height * scale);
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("图片处理失败");
+    ctx.drawImage(bitmap, 0, 0, width, height);
+
+    const cx = (xPct / 100) * width;
+    const cy = (yPct / 100) * height;
+    const radius = Math.max(18, Math.min(width, height) * 0.045);
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(5, radius * 0.22);
+    ctx.strokeStyle = "#ffffff";
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(3, radius * 0.13);
+    ctx.strokeStyle = "#3291ff";
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(4, radius * 0.16), 0, Math.PI * 2);
+    ctx.fillStyle = "#3291ff";
+    ctx.fill();
+
+    const outBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.85),
+    );
+    if (!outBlob) throw new Error("图片处理失败");
+    const buf = new Uint8Array(await outBlob.arrayBuffer());
+    return { dataBase64: bytesToBase64(buf), mimeType: "image/jpeg" };
+  } finally {
+    bitmap.close();
+  }
 }
 
 function fmtDate(iso: string): string {
@@ -557,7 +824,189 @@ function SpeedToggle({
   );
 }
 
-/** Example sentence with tap-a-word playback: tap a word, hear from there to the end. */
+/**
+ * Client-only shadowing recorder: record yourself repeating the Korean phrase,
+ * then A/B compare your own voice against the TTS audio. Zero server cost.
+ */
+function ShadowingBar({
+  compareText,
+  speed,
+}: {
+  compareText: string;
+  speed: number;
+}) {
+  const supported =
+    typeof window !== "undefined" &&
+    typeof MediaRecorder !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia);
+  const [recording, setRecording] = useState(false);
+  const [seconds, setSeconds] = useState(0);
+  const [recUrl, setRecUrl] = useState<string | null>(null);
+  const [playingMine, setPlayingMine] = useState(false);
+  const [recError, setRecError] = useState("");
+  const mediaRef = useRef<{ recorder: MediaRecorder; stream: MediaStream } | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  const cleanupRecording = () => {
+    window.clearInterval(timerRef.current);
+    if (mediaRef.current) {
+      mediaRef.current.stream.getTracks().forEach((t) => t.stop());
+      mediaRef.current = null;
+    }
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    setPlayingMine(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      cleanupRecording();
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (recUrl) URL.revokeObjectURL(recUrl);
+    };
+  }, [recUrl]);
+
+  useEffect(() => {
+    // Reset recording when moving to another word.
+    cleanupRecording();
+    setRecording(false);
+    setSeconds(0);
+    setRecError("");
+    setRecUrl(null);
+  }, [compareText]);
+
+  if (!supported) return null;
+
+  const stopRec = () => {
+    window.clearInterval(timerRef.current);
+    if (mediaRef.current && mediaRef.current.recorder.state !== "inactive") {
+      mediaRef.current.recorder.stop();
+    }
+    setRecording(false);
+  };
+
+  const startRec = async () => {
+    stopSpeech();
+    if (audioRef.current) {
+      audioRef.current.pause();
+      setPlayingMine(false);
+    }
+    setRecError("");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks: BlobPart[] = [];
+      const recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunks.push(e.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        mediaRef.current = null;
+        if (chunks.length > 0) {
+          const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+          setRecUrl(URL.createObjectURL(blob));
+        }
+      };
+      mediaRef.current = { recorder, stream };
+      recorder.start();
+      setRecording(true);
+      setSeconds(0);
+      const started = Date.now();
+      timerRef.current = window.setInterval(() => {
+        const elapsed = Math.floor((Date.now() - started) / 1000);
+        setSeconds(elapsed);
+        if (elapsed >= 15) stopRec();
+      }, 250);
+    } catch {
+      setRecError("无法打开麦克风，检查权限后再试");
+    }
+  };
+
+  const togglePlayMine = () => {
+    if (!recUrl) return;
+    stopSpeech();
+    if (!audioRef.current || audioRef.current.src !== recUrl) {
+      audioRef.current = new Audio(recUrl);
+      audioRef.current.onended = () => setPlayingMine(false);
+    }
+    if (playingMine) {
+      audioRef.current.pause();
+      setPlayingMine(false);
+    } else {
+      audioRef.current.currentTime = 0;
+      audioRef.current
+        .play()
+        .then(() => setPlayingMine(true))
+        .catch(() => setRecError("回放失败，请重录"));
+    }
+  };
+
+  return (
+    <div className="mt-3 border-t border-[var(--border)] pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        {recording ? (
+          <Press
+            onClick={stopRec}
+            className="flex h-8 items-center gap-1.5 rounded-full bg-[var(--danger)] px-3.5 text-xs font-semibold text-white"
+          >
+            <Square size={12} fill="currentColor" />
+            录音中 {seconds}s · 点此停止
+          </Press>
+        ) : recUrl ? (
+          <>
+            <Press
+              onClick={togglePlayMine}
+              className={`flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold ${
+                playingMine ? "bg-[var(--accent)] text-white" : "bg-[var(--surface)] text-[var(--text)]"
+              }`}
+            >
+              {playingMine ? <Square size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
+              {playingMine ? "停止回放" : "听自己"}
+            </Press>
+            <Press
+              onClick={() => {
+                if (audioRef.current) {
+                  audioRef.current.pause();
+                  setPlayingMine(false);
+                }
+                speak(compareText, speed, `shadow:${compareText}`);
+              }}
+              className="flex h-8 items-center gap-1.5 rounded-full bg-[var(--surface)] px-3.5 text-xs font-medium text-[var(--accent)]"
+            >
+              <Volume2 size={13} /> 听原声
+            </Press>
+            <Press
+              onClick={startRec}
+              className="flex h-8 items-center gap-1 rounded-full px-2.5 text-xs text-[var(--dim)]"
+            >
+              <Mic size={13} /> 重录
+            </Press>
+          </>
+        ) : (
+          <Press
+            onClick={startRec}
+            className="flex h-8 items-center gap-1.5 rounded-full bg-[var(--surface)] px-3.5 text-xs font-medium text-[var(--text)]"
+          >
+            <Mic size={13} className="text-[var(--accent)]" /> 跟读录音对比
+          </Press>
+        )}
+      </div>
+      {recError && <p className="mt-1.5 text-xs text-[var(--danger)]">{recError}</p>}
+    </div>
+  );
+}
+
+/**
+ * Example sentence with tap-a-word playback: tap any word to hear from that
+ * word to the next punctuation mark, with active phrase highlighting.
+ */
 function ExampleSentence({
   ko,
   zh,
@@ -567,31 +1016,97 @@ function ExampleSentence({
   zh: string;
   speed: number;
 }) {
+  const speech = useSpeechStatus();
   if (!ko) return null;
   const tokens = ko.split(/\s+/).filter(Boolean);
+  const fullKey = `full:${ko}`;
+  const isFullPlaying = speech.kind === "playing" && speech.activeKey === fullKey;
+
+  let activeRange: [number, number] | null = null;
+  if (speech.kind === "playing" && speech.activeKey?.startsWith(`slice:${ko}:`)) {
+    const parts = speech.activeKey.slice(`slice:${ko}:`.length).split(":");
+    const s = Number(parts[0]);
+    const e = Number(parts[1]);
+    if (!Number.isNaN(s) && !Number.isNaN(e)) activeRange = [s, e];
+  } else if (isFullPlaying) {
+    activeRange = [0, tokens.length - 1];
+  }
+
   return (
     <div>
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-        {tokens.map((tok, i) => (
-          <button
-            key={`${i}-${tok}`}
-            type="button"
-            aria-label={`从 ${tok} 开始朗读例句`}
-            onClick={() => speak(tokens.slice(i).join(" "), speed)}
-            className="min-h-0 rounded-md px-0.5 text-lg leading-snug text-[var(--text)] active:bg-[var(--fill-strong)]"
-          >
-            {tok}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center gap-x-1 gap-y-1" lang="ko">
+        {tokens.map((tok, i) => {
+          const highlighted = activeRange != null && i >= activeRange[0] && i <= activeRange[1];
+          return (
+            <button
+              key={`${i}-${tok}`}
+              type="button"
+              aria-label={`从 ${tok} 念到下一个标点`}
+              onClick={() => {
+                const { endIndex, text } = sliceToPunctuation(tokens, i);
+                speak(text, speed, `slice:${ko}:${i}:${endIndex}`);
+              }}
+              className={`min-h-0 rounded-md px-1 py-0.5 text-lg leading-snug transition-colors active:bg-[var(--fill-strong)] ${
+                highlighted
+                  ? "bg-[var(--accent)]/15 font-medium text-[var(--accent)]"
+                  : "text-[var(--text)]"
+              }`}
+            >
+              {tok}
+            </button>
+          );
+        })}
         <Press
-          ariaLabel="朗读整句例句"
-          onClick={() => speak(ko, speed)}
+          ariaLabel={isFullPlaying ? "停止朗读例句" : "朗读整句例句"}
+          onClick={() => speak(ko, speed, fullKey)}
           className="glass-tinted ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white"
         >
-          <Volume2 size={16} />
+          {isFullPlaying ? <Square size={12} fill="currentColor" /> : <Volume2 size={16} />}
         </Press>
       </div>
       {zh && <p className="mt-1.5 text-sm text-[var(--dim)]">{zh}</p>}
+    </div>
+  );
+}
+
+/** High-frequency Korean collocations, each tappable for TTS. */
+function CollocationsBlock({
+  raw,
+  speed,
+}: {
+  raw: string;
+  speed: number;
+}) {
+  const speech = useSpeechStatus();
+  const list = parseCollocations(raw);
+  if (list.length === 0) return null;
+  return (
+    <div className="mt-4 rounded-[18px] bg-[var(--fill)] p-3.5 text-left">
+      <p className="mb-2 text-xs text-[var(--dim)]">常用搭配 · 点一下听读音</p>
+      <div className="flex flex-col gap-1.5">
+        {list.map((c, idx) => {
+          const key = `col:${c.ko}`;
+          const playing = speech.kind === "playing" && speech.activeKey === key;
+          return (
+            <button
+              key={`${idx}-${c.ko}`}
+              type="button"
+              onClick={() => speak(c.ko, speed, key)}
+              className={`flex min-h-0 items-center justify-between gap-3 rounded-[12px] px-2.5 py-2 text-left transition-colors ${
+                playing ? "bg-[var(--accent)]/15" : "bg-[var(--surface)]/80 active:bg-[var(--fill-strong)]"
+              }`}
+            >
+              <span className="min-w-0 flex-1">
+                <span lang="ko" className={`block text-[15px] font-medium ${playing ? "text-[var(--accent)]" : "text-[var(--text)]"}`}>
+                  {c.ko}
+                </span>
+                {c.zh && <span className="block text-xs text-[var(--dim)]">{c.zh}</span>}
+              </span>
+              <Volume2 size={15} className="shrink-0 text-[var(--accent)]" />
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -619,19 +1134,50 @@ function SpeakerButton({
   speed: number;
   filled?: boolean;
 }) {
+  const speech = useSpeechStatus();
+  const key = `word:${word.id}:${word.korean}`;
+  const playing = speech.kind === "playing" && speech.activeKey === key;
   return (
     <Press
-      ariaLabel={`朗读 ${word.korean}`}
+      ariaLabel={playing ? `停止朗读 ${word.korean}` : `朗读 ${word.korean}`}
       onPressStart={() => prefetchSpeech(word.korean)}
-      onClick={() => speak(word.korean, speed)}
+      onClick={() => speak(word.korean, speed, key)}
       className={
         filled
           ? "glass-tinted flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white"
-          : "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--fill)] text-[var(--accent)]"
+          : `flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
+              playing ? "bg-[var(--accent)] text-white" : "bg-[var(--fill)] text-[var(--accent)]"
+            }`
       }
     >
-      <Volume2 size={filled ? 21 : 18} />
+      {playing ? <Square size={filled ? 16 : 13} fill="currentColor" /> : <Volume2 size={filled ? 21 : 18} />}
     </Press>
+  );
+}
+
+/** Focused object thumbnail: centers the crop on the object's (x%, y%) anchor. */
+function AnchorThumb({
+  word,
+  sizeClass,
+}: {
+  word: Word;
+  sizeClass: string;
+}) {
+  if (!word.photoUrl) {
+    return (
+      <span className={`flex shrink-0 items-center justify-center rounded-[12px] bg-[var(--fill)] text-[var(--dim)] ${sizeClass}`}>
+        <BookOpen size={18} />
+      </span>
+    );
+  }
+  const pos = word.x != null && word.y != null ? `${word.x}% ${word.y}%` : "50% 50%";
+  return (
+    <img
+      src={word.photoUrl}
+      alt=""
+      style={{ objectPosition: pos }}
+      className={`shrink-0 rounded-[12px] object-cover ${sizeClass}`}
+    />
   );
 }
 
@@ -652,7 +1198,7 @@ function FormRow({
   children: ReactNode;
 }) {
   return (
-    <label className="flex h-12 items-center gap-3 px-4">
+    <label className="flex min-h-12 items-center gap-3 px-4 py-2">
       <span className="w-[4.5rem] shrink-0 text-[15px] text-[var(--dim)]">{label}</span>
       {children}
     </label>
@@ -666,11 +1212,13 @@ const formInputCls =
 
 function WordSheet({
   word,
+  photoContextId,
   speed,
   setSpeed,
   onClose,
 }: {
   word: Word;
+  photoContextId: number | null;
   speed: number;
   setSpeed: (s: number) => void;
   onClose: () => void;
@@ -681,6 +1229,9 @@ function WordSheet({
   const [form, setForm] = useState({
     korean: word.korean,
     chinese: word.chinese,
+    pronunciation: word.pronunciation,
+    etymology: word.etymology,
+    collocations: word.collocations,
     romanization: word.romanization,
     exampleKo: word.exampleKo,
     exampleZh: word.exampleZh,
@@ -713,14 +1264,25 @@ function WordSheet({
     },
     onError: () => setFormError("删除失败，请重试"),
   });
+  const unpin = useMutation({
+    mutationFn: () => {
+      if (photoContextId == null) throw new Error("缺少照片信息");
+      return api.removeAnchor({ photoId: photoContextId, wordId: word.id });
+    },
+    onSuccess: () => {
+      invalidate();
+      onClose();
+    },
+    onError: () => setFormError("移出标签失败，请重试"),
+  });
 
   return (
     <div className="fixed inset-0 z-40 flex items-end justify-center" role="dialog" aria-modal="true" aria-label={`单词 ${word.korean}`}>
       <button type="button" aria-label="关闭词卡" className="absolute inset-0 bg-black/40" onClick={onClose} />
-      <div className="relative max-h-[88dvh] w-full max-w-lg overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pb-safe pt-2.5 shadow-[0_-12px_40px_rgba(0,0,0,0.18)]">
+      <div className="relative max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pb-safe pt-2.5 shadow-[0_-12px_40px_rgba(0,0,0,0.18)]">
         <div aria-hidden="true" className="mx-auto mb-4 h-[5px] w-9 rounded-full bg-[var(--fill-strong)]" />
         <div className="mb-2 flex items-start justify-between gap-3">
-          <div className="flex items-center gap-2 pt-1.5 text-[13px] text-[var(--dim)]">
+          <div className="flex flex-wrap items-center gap-2 pt-1.5 text-[13px] text-[var(--dim)]">
             <StageDots stage={word.stage} />
             <span>{nextReviewLabel(word)}</span>
             {word.reviewCount > 0 && <span>· 已复习 {word.reviewCount} 次</span>}
@@ -738,54 +1300,86 @@ function WordSheet({
         {!editing ? (
           <div className="pb-5">
             <div className="flex items-center gap-3">
-              <h2 className="text-4xl font-bold tracking-tight text-[var(--text)]">{word.korean}</h2>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 lang="ko" className="text-4xl font-bold tracking-tight text-[var(--text)]">{word.korean}</h2>
+                  {word.pronunciation && (
+                    <span lang="ko" className="text-base font-medium text-[var(--accent)]">[{word.pronunciation}]</span>
+                  )}
+                </div>
+              </div>
               <SpeakerButton word={word} speed={speed} filled />
               <div className="ml-auto">
                 <SpeedToggle speed={speed} setSpeed={setSpeed} />
               </div>
             </div>
-            {word.romanization && <p className="mt-1 text-base text-[var(--dim)]">[{word.romanization}]</p>}
-            <p className="mt-2 text-xl text-[var(--text)]">{word.chinese}</p>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <p className="text-xl font-medium text-[var(--text)]">{word.chinese}</p>
+              {word.etymology && (
+                <span className="rounded-full bg-[var(--fill)] px-2.5 py-0.5 text-xs font-medium text-[var(--dim)]">
+                  {word.etymology}
+                </span>
+              )}
+            </div>
+            {word.romanization && (
+              <p className="mt-1 text-xs text-[var(--dim)]">罗马音：{word.romanization}</p>
+            )}
+
+            <CollocationsBlock raw={word.collocations} speed={speed} />
 
             {word.exampleKo && (
-              <div className="mt-5 rounded-[20px] bg-[var(--fill)] p-4">
-                <p className="mb-2 text-xs text-[var(--dim)]">例句 · 点任意词从那里开始念</p>
+              <div className="mt-4 rounded-[20px] bg-[var(--fill)] p-4">
+                <p className="mb-2 text-xs text-[var(--dim)]">例句 · 点任意词念到下个标点</p>
                 <ExampleSentence ko={word.exampleKo} zh={word.exampleZh} speed={speed} />
+                <ShadowingBar compareText={word.exampleKo} speed={speed} />
               </div>
             )}
 
             {formError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{formError}</p>}
 
-            <div className="mt-6 flex gap-3">
+            <div className="mt-5 flex gap-2.5">
               <Press
                 onClick={() => {
                   setForm({
                     korean: word.korean,
                     chinese: word.chinese,
+                    pronunciation: word.pronunciation,
+                    etymology: word.etymology,
+                    collocations: word.collocations,
                     romanization: word.romanization,
                     exampleKo: word.exampleKo,
                     exampleZh: word.exampleZh,
                   });
                   setEditing(true);
                 }}
-                className="flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-[var(--fill)] font-medium text-[var(--text)]"
+                className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--fill)] font-medium text-[var(--text)]"
               >
-                <Pencil size={16} /> 纠正
+                <Pencil size={15} /> 纠正
               </Press>
+              {photoContextId != null && (
+                <Press
+                  onClick={() => unpin.mutate()}
+                  disabled={unpin.isPending}
+                  className="flex h-12 flex-1 items-center justify-center rounded-full bg-[var(--fill)] text-sm font-medium text-[var(--dim)]"
+                >
+                  仅移出本图
+                </Press>
+              )}
               {confirmDelete ? (
                 <Press
                   onClick={() => remove.mutate()}
                   disabled={remove.isPending}
-                  className="flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-[var(--danger)] font-medium text-white"
+                  className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--danger)] font-medium text-white"
                 >
-                  <Trash2 size={16} /> 确认删除
+                  <Trash2 size={15} /> 确认删除
                 </Press>
               ) : (
                 <Press
                   onClick={() => setConfirmDelete(true)}
-                  className="flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-[var(--fill)] font-medium text-[var(--danger)]"
+                  className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--fill)] font-medium text-[var(--danger)]"
                 >
-                  <Trash2 size={16} /> 删除
+                  <Trash2 size={15} /> 删词
                 </Press>
               )}
             </div>
@@ -807,11 +1401,28 @@ function WordSheet({
               <FormRow label="韩语">
                 <input {...FIELDS.updateWord.korean} aria-label="韩语" className={formInputCls} value={form.korean} onChange={(e) => setForm({ ...form, korean: e.target.value })} />
               </FormRow>
+              <FormRow label="音变读音">
+                <input {...FIELDS.updateWord.pronunciation} aria-label="音变读音" placeholder="无音变可留空，如 책쌍" className={formInputCls} value={form.pronunciation} onChange={(e) => setForm({ ...form, pronunciation: e.target.value })} />
+              </FormRow>
               <FormRow label="中文意思">
                 <input {...FIELDS.updateWord.chinese} aria-label="中文意思" className={formInputCls} value={form.chinese} onChange={(e) => setForm({ ...form, chinese: e.target.value })} />
               </FormRow>
+              <FormRow label="词源拆解">
+                <input {...FIELDS.updateWord.etymology} aria-label="词源拆解" placeholder="如 冷(냉) 藏(장) 庫(고)" className={formInputCls} value={form.etymology} onChange={(e) => setForm({ ...form, etymology: e.target.value })} />
+              </FormRow>
               <FormRow label="罗马音">
                 <input {...FIELDS.updateWord.romanization} aria-label="罗马音" className={formInputCls} value={form.romanization} onChange={(e) => setForm({ ...form, romanization: e.target.value })} />
+              </FormRow>
+              <FormRow label="常用搭配">
+                <textarea
+                  aria-label="常用搭配（每行 韩语|中文）"
+                  rows={2}
+                  maxLength={300}
+                  placeholder="每行一条：韩语搭配|中文"
+                  className={`${formInputCls} resize-none py-1 text-sm leading-snug`}
+                  value={form.collocations}
+                  onChange={(e) => setForm({ ...form, collocations: e.target.value })}
+                />
               </FormRow>
               <FormRow label="韩语例句">
                 <input {...FIELDS.updateWord.exampleKo} aria-label="韩语例句" className={formInputCls} value={form.exampleKo} onChange={(e) => setForm({ ...form, exampleKo: e.target.value })} />
@@ -844,65 +1455,147 @@ function WordSheet({
 
 function LabeledPhoto({
   url,
+  width,
+  height,
   alt,
   words,
   onWord,
   highlightId,
   marker,
+  pinMode,
+  pinPending,
+  onPickPoint,
 }: {
   url: string;
+  width?: number | null;
+  height?: number | null;
   alt: string;
   words: Word[];
   onWord?: (w: Word) => void;
   highlightId?: number;
   marker?: Word;
+  pinMode?: boolean;
+  pinPending?: { x: number; y: number } | null;
+  onPickPoint?: (x: number, y: number) => void;
 }) {
+  const frameRef = useRef<HTMLDivElement>(null);
+  const placed = useMemo(() => layoutLabels(words), [words]);
+  const isLandscape = width != null && height != null && width >= height;
+
+  const handleFrameClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!pinMode || !onPickPoint || !frameRef.current) return;
+    const rect = frameRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = Math.min(96, Math.max(4, ((e.clientX - rect.left) / rect.width) * 100));
+    const y = Math.min(96, Math.max(4, ((e.clientY - rect.top) / rect.height) * 100));
+    onPickPoint(x, y);
+  };
+
   return (
-    <div className="relative overflow-hidden rounded-[24px] bg-black">
-      <img src={url} alt={alt} className="block max-h-[62dvh] w-full object-contain" />
-      {marker && marker.x != null && marker.y != null && (
-        <span
-          aria-hidden="true"
-          className="pulse-dot absolute flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-[3px] border-white bg-black/50 shadow-[0_2px_10px_rgba(0,0,0,0.5)]"
-          style={{ left: `${marker.x}%`, top: `${marker.y}%` }}
-        >
-          <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
-        </span>
-      )}
-      {words
-        .filter((w) => w.x != null && w.y != null)
-        .map((w) => (
-          <span
-            key={w.id}
-            className="absolute -translate-x-1/2 -translate-y-1/2"
-            style={{
-              left: `${Math.min(86, Math.max(14, w.x ?? 50))}%`,
-              top: `${Math.min(92, Math.max(8, w.y ?? 50))}%`,
-            }}
+    <div className="flex justify-center overflow-hidden rounded-[24px] bg-black">
+      {/* The inner inline-block wraps the rendered <img> edge-to-edge so
+          percentage coordinates stay locked to the actual photo pixels with
+          zero letterbox drift on portrait photos. */}
+      <div
+        ref={frameRef}
+        onClick={handleFrameClick}
+        className={`relative inline-block max-w-full leading-none ${
+          isLandscape ? "w-full" : ""
+        } ${pinMode ? "cursor-crosshair" : ""}`}
+      >
+        <img
+          src={url}
+          alt={alt}
+          width={width ?? undefined}
+          height={height ?? undefined}
+          className={`block max-h-[62dvh] max-w-full ${isLandscape ? "h-auto w-full" : "h-auto w-auto"}`}
+        />
+
+        {/* Connector lines when a pill had to shift away from a crowded anchor. */}
+        {placed.some((p) => p.shifted) && (
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 h-full w-full"
           >
-            {/* Real liquid glass over the photo: the label bends the image at its rim. */}
-            <GlassCard
-              material="tinted"
-              className="rounded-full bg-white/85"
-              style={
-                highlightId === w.id
-                  ? { outline: "2px solid var(--accent)", outlineOffset: 1 }
-                  : undefined
-              }
+            {placed
+              .filter((p) => p.shifted)
+              .map((p) => (
+                <line
+                  key={`line-${p.word.id}`}
+                  x1={p.ax}
+                  y1={p.ay}
+                  x2={p.lx}
+                  y2={p.ly}
+                  stroke="rgba(255,255,255,0.85)"
+                  strokeWidth="0.6"
+                  vectorEffect="non-scaling-stroke"
+                />
+              ))}
+          </svg>
+        )}
+
+        {placed
+          .filter((p) => p.shifted)
+          .map((p) => (
+            <span
+              key={`dot-${p.word.id}`}
+              aria-hidden="true"
+              className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-[var(--accent)] shadow-sm"
+              style={{ left: `${p.ax}%`, top: `${p.ay}%` }}
+            />
+          ))}
+
+        {marker && marker.x != null && marker.y != null && (
+          <span
+            aria-hidden="true"
+            className="pulse-dot pointer-events-none absolute flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-[3px] border-white bg-black/45 shadow-[0_2px_10px_rgba(0,0,0,0.5)]"
+            style={{ left: `${marker.x}%`, top: `${marker.y}%` }}
+          >
+            <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent)]" />
+          </span>
+        )}
+
+        {pinPending && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-[var(--accent)]/85 text-white shadow-lg"
+            style={{ left: `${pinPending.x}%`, top: `${pinPending.y}%` }}
+          >
+            <Loader2 size={16} className="animate-spin" />
+          </span>
+        )}
+
+        {!pinMode &&
+          placed.map(({ word: w, lx, ly }) => (
+            <span
+              key={w.id}
+              className="absolute -translate-x-1/2 -translate-y-1/2"
+              style={{ left: `${lx}%`, top: `${ly}%` }}
             >
               <button
                 type="button"
+                lang="ko"
                 aria-label={`单词 ${w.korean}，${w.chinese}`}
-                onClick={() => onWord?.(w)}
-                className="flex h-8 min-h-8 items-center gap-1.5 whitespace-nowrap px-3 text-sm font-semibold text-[#1d1d1f]"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onWord?.(w);
+                }}
+                style={
+                  highlightId === w.id
+                    ? { outline: "2px solid var(--accent)", outlineOffset: 1 }
+                    : undefined
+                }
+                className="photo-pill flex h-8 min-h-8 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-sm font-semibold text-[#1d1d1f] active:scale-95"
               >
                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] ${highlightId === w.id ? "pulse-dot" : ""}`} />
                 {w.korean}
-                <Volume2 size={13} className="shrink-0 opacity-50" />
+                <Volume2 size={13} className="shrink-0 opacity-55" />
               </button>
-            </GlassCard>
-          </span>
-        ))}
+            </span>
+          ))}
+      </div>
     </div>
   );
 }
@@ -916,10 +1609,13 @@ function PhotoView({
   photoId: number;
   speed: number;
   onBack: () => void;
-  onWord: (w: Word) => void;
+  onWord: (w: Word, fromPhotoId: number) => void;
 }) {
   const queryClient = useQueryClient();
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [pinMode, setPinMode] = useState(false);
+  const [pinPending, setPinPending] = useState<{ x: number; y: number } | null>(null);
+  const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const detail = useQuery({
     queryKey: ["photo", photoId],
@@ -933,6 +1629,37 @@ function PhotoView({
     },
     onError: () => setError("删除失败，请重试"),
   });
+  const pinPoint = useMutation({
+    mutationFn: async (pt: { x: number; y: number; url: string }) => {
+      const marked = await renderMarkedPhoto(pt.url, pt.x, pt.y);
+      return api.pinWordAtPoint({
+        photoId,
+        dataBase64: marked.dataBase64,
+        mimeType: marked.mimeType,
+        x: pt.x,
+        y: pt.y,
+      });
+    },
+    onSuccess: (res) => {
+      setPinPending(null);
+      if (!res.ok || !res.word) {
+        setError(res.error ?? "没认出这个位置，换个清楚的点再试");
+        return;
+      }
+      setError("");
+      setPinMode(false);
+      setNotice(
+        res.isNew
+          ? `已钉上新词「${res.word.korean}」（${res.word.chinese}）`
+          : `「${res.word.korean}」已在词库，已把标签钉在这张照片上`,
+      );
+      queryClient.invalidateQueries();
+    },
+    onError: () => {
+      setPinPending(null);
+      setError("点图识别失败，请稍后重试或去词库手动加词");
+    },
+  });
 
   const photo = detail.data?.photo;
   const words = detail.data?.words ?? [];
@@ -944,7 +1671,7 @@ function PhotoView({
 
   return (
     <div>
-      <div className="mb-3 flex h-10 items-center justify-between">
+      <div className="mb-3 flex h-10 items-center justify-between gap-2">
         <Press
           onClick={onBack}
           ariaLabel="返回照片列表"
@@ -952,29 +1679,78 @@ function PhotoView({
         >
           <ChevronLeft size={20} /> 返回
         </Press>
-        {photo && <span className="text-sm text-[var(--dim)]">{fmtDate(photo.createdAt)} · {words.length} 个词</span>}
+        {photo && (
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-[var(--dim)]">{fmtDate(photo.createdAt)} · {words.length} 词</span>
+            <Press
+              onClick={() => {
+                setError("");
+                setNotice("");
+                setPinMode((v) => !v);
+              }}
+              disabled={pinPoint.isPending}
+              className={`flex h-9 items-center gap-1 rounded-full px-3 text-xs font-medium ${
+                pinMode
+                  ? "glass-tinted bg-[var(--accent)] text-white"
+                  : "glass-plain bg-[var(--surface)] text-[var(--accent)]"
+              }`}
+            >
+              <Crosshair size={14} /> {pinMode ? "取消补标" : "点图加词"}
+            </Press>
+          </div>
+        )}
       </div>
 
       {detail.isPending && <p className="py-16 text-center text-[var(--dim)]">加载中…</p>}
       {detail.isError && <p className="py-16 text-center text-[var(--dim)]">加载失败，下拉重试</p>}
       {photo && (
         <>
-          <LabeledPhoto url={photo.url} alt="学习照片，韩语标签钉在物品上" words={words} onWord={onWord} />
-          <p className="mt-2.5 text-center text-[13px] text-[var(--dim)]">点标签看词卡、听发音</p>
+          {pinMode && (
+            <p role="status" className="mb-2.5 rounded-[14px] bg-[var(--accent)]/12 px-3.5 py-2 text-center text-xs font-medium text-[var(--accent)]">
+              直接点照片里想学的那个物品，AI 会单独识别并钉上标签
+            </p>
+          )}
+          <LabeledPhoto
+            url={photo.url}
+            width={photo.width}
+            height={photo.height}
+            alt="学习照片，韩语标签钉在物品上"
+            words={words}
+            onWord={(w) => onWord(w, photo.id)}
+            pinMode={pinMode}
+            pinPending={pinPending}
+            onPickPoint={(x, y) => {
+              if (pinPoint.isPending) return;
+              setError("");
+              setPinPending({ x, y });
+              pinPoint.mutate({ x, y, url: photo.url });
+            }}
+          />
+          <p className="mt-2.5 text-center text-[13px] text-[var(--dim)]">
+            {pinPoint.isPending ? "正在识别你点的物品…" : "点标签看词卡、听发音，没标到的可点右上角「点图加词」"}
+          </p>
+          {notice && (
+            <p role="status" className="mt-3 rounded-[14px] bg-[var(--surface)] px-3.5 py-2.5 text-sm text-[var(--text)]">
+              {notice}
+            </p>
+          )}
           <div className="mt-4 overflow-hidden rounded-[20px] bg-[var(--surface)] [&>*+*]:border-t [&>*+*]:border-[var(--border)]">
             {words.map((w) => (
               <div key={w.id} className="flex items-center gap-2 py-2 pl-4 pr-2.5">
                 <button
                   type="button"
-                  onClick={() => onWord(w)}
+                  onClick={() => onWord(w, photo.id)}
                   aria-label={`查看 ${w.korean}`}
                   className="min-w-0 flex-1 py-1 text-left"
                 >
-                  <span className="block truncate text-lg font-semibold text-[var(--text)]">
+                  <span lang="ko" className="block truncate text-lg font-semibold text-[var(--text)]">
                     {w.korean}
-                    {w.romanization && <span className="ml-2 text-sm font-normal text-[var(--dim)]">[{w.romanization}]</span>}
+                    {w.pronunciation && <span className="ml-1.5 text-sm font-normal text-[var(--accent)]">[{w.pronunciation}]</span>}
                   </span>
-                  <span className="block truncate text-sm text-[var(--dim)]">{w.chinese} · {nextReviewLabel(w)}</span>
+                  <span className="block truncate text-sm text-[var(--dim)]">
+                    {w.chinese}
+                    {w.etymology ? ` · ${w.etymology}` : ""} · {nextReviewLabel(w)}
+                  </span>
                 </button>
                 <SpeakerButton word={w} speed={speed} />
               </div>
@@ -1006,19 +1782,36 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
   const [session, setSession] = useState<Word[] | null>(null);
   const [index, setIndex] = useState(0);
   const [revealed, setRevealed] = useState(false);
+  const [showHint, setShowHint] = useState(false);
+  const [requeuedCounts, setRequeuedCounts] = useState<Record<number, number>>({});
+  const [requeueNotice, setRequeueNotice] = useState("");
   const [doneCount, setDoneCount] = useState(0);
   const [error, setError] = useState("");
 
   const grade = useMutation({
-    mutationFn: (g: "forgot" | "fuzzy" | "known") => {
+    mutationFn: async (g: "forgot" | "fuzzy" | "known") => {
       const current = session?.[index];
       if (!current) throw new Error("没有正在复习的词");
-      return api.gradeWord({ wordId: current.id, grade: g });
+      const res = await api.gradeWord({ wordId: current.id, grade: g });
+      return { res, grade: g, word: current };
     },
-    onSuccess: () => {
+    onSuccess: ({ grade: g, word }) => {
       setError("");
       setDoneCount((c) => c + 1);
       setRevealed(false);
+      setShowHint(false);
+      if (g === "forgot") {
+        const seen = requeuedCounts[word.id] ?? 0;
+        if (seen < 2) {
+          setRequeuedCounts((prev) => ({ ...prev, [word.id]: seen + 1 }));
+          setSession((prev) => (prev ? [...prev, word] : prev));
+          setRequeueNotice(`「${word.korean}」已排到本轮末尾再记一次`);
+        } else {
+          setRequeueNotice("");
+        }
+      } else {
+        setRequeueNotice("");
+      }
       setIndex((i) => i + 1);
       queryClient.invalidateQueries({ queryKey: ["home"] });
     },
@@ -1044,12 +1837,14 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
           <Check size={30} strokeWidth={2.5} />
         </span>
         <h2 className="text-2xl font-bold tracking-tight text-[var(--text)]">复习完成</h2>
-        <p className="mt-2 text-[var(--dim)]">这轮复习了 {doneCount} 个词。忘了的词 10 分钟后还会再出现。</p>
+        <p className="mt-2 text-[var(--dim)]">这轮完成了 {doneCount} 次回忆。忘了的词已经重练过，10 分钟后还能巩固。</p>
         <Press
           onClick={() => {
             setSession(null);
             setIndex(0);
             setDoneCount(0);
+            setRequeuedCounts({});
+            setRequeueNotice("");
             queryClient.invalidateQueries();
           }}
           className="glass-tinted mt-7 h-12 rounded-full bg-[var(--accent)] px-8 font-semibold text-white"
@@ -1079,7 +1874,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
         {queue.data && due.length > 0 && (
           <>
             <p className="mt-1.5 text-[15px] leading-relaxed text-[var(--dim)]">
-              {due.length} 个词到期。先看照片想韩语，想不起来再翻开——绑着实物记，比背词表牢。
+              {due.length} 个词到期。直接看实物圆点脱口而出韩语，想不起来再点中文提示——跳过中译韩，记得更牢。
             </p>
             <Press
               onClick={() => {
@@ -1087,6 +1882,9 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
                 setIndex(0);
                 setDoneCount(0);
                 setRevealed(false);
+                setShowHint(false);
+                setRequeuedCounts({});
+                setRequeueNotice("");
               }}
               className="glass-tinted mt-6 h-12 w-full rounded-full bg-[var(--accent)] text-[17px] font-semibold text-white"
             >
@@ -1095,7 +1893,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
             <div className="mt-6 overflow-hidden rounded-[20px] bg-[var(--surface)] [&>*+*]:border-t [&>*+*]:border-[var(--border)]">
               {due.slice(0, 20).map((w) => (
                 <div key={w.id} className="flex items-center gap-3 px-4 py-2.5">
-                  {w.photoUrl && <img src={w.photoUrl} alt="" className="h-10 w-10 rounded-[10px] object-cover" />}
+                  <AnchorThumb word={w} sizeClass="h-10 w-10" />
                   <span className="flex-1 text-[var(--text)]">{w.chinese}</span>
                   <StageDots stage={w.stage} />
                 </div>
@@ -1122,9 +1920,15 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
         />
       </div>
 
+      {requeueNotice && !revealed && (
+        <p role="status" className="mb-3 text-center text-xs text-[var(--accent)]">{requeueNotice}</p>
+      )}
+
       {current.photoUrl ? (
         <LabeledPhoto
           url={current.photoUrl}
+          width={current.photoWidth}
+          height={current.photoHeight}
           alt="复习照片，看标记处物品想韩语"
           words={revealed ? [current] : []}
           highlightId={current.id}
@@ -1136,31 +1940,62 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
         </div>
       )}
 
-      <p className="mt-5 text-center text-xl font-medium text-[var(--text)]">
-        {current.photoUrl ? `标记处是「${current.chinese}」，韩语怎么说？` : "这个词的韩语怎么说？"}
-      </p>
-
       {!revealed ? (
-        <Press
-          onClick={() => {
-            setRevealed(true);
-            speak(current.korean, speed);
-          }}
-          className="glass-tinted mt-5 h-12 w-full rounded-full bg-[var(--accent)] text-[17px] font-semibold text-white"
-        >
-          想好了，翻开看
-        </Press>
+        <>
+          <div className="mt-5 text-center">
+            <p className="text-xl font-medium text-[var(--text)]">
+              {current.photoUrl
+                ? showHint
+                  ? `标记处是「${current.chinese}」，韩语怎么说？`
+                  : "标记处的物品，韩语怎么说？"
+                : "这个词的韩语怎么说？"}
+            </p>
+            {current.photoUrl && !showHint && (
+              <button
+                type="button"
+                onClick={() => setShowHint(true)}
+                className="mt-2 inline-flex min-h-0 items-center gap-1 rounded-full bg-[var(--fill)] px-3 py-1 text-xs font-medium text-[var(--dim)]"
+              >
+                <Eye size={13} /> 看中文提示
+              </button>
+            )}
+          </div>
+          <Press
+            onClick={() => {
+              setRevealed(true);
+              speak(current.korean, speed, `word:${current.id}:${current.korean}`);
+            }}
+            className="glass-tinted mt-5 h-12 w-full rounded-full bg-[var(--accent)] text-[17px] font-semibold text-white"
+          >
+            想好了，翻开看
+          </Press>
+        </>
       ) : (
         <>
           <div className="mt-4 rounded-[24px] bg-[var(--surface)] p-5 text-center">
             <div className="flex items-center justify-center gap-3">
-              <span className="text-4xl font-bold tracking-tight text-[var(--text)]">{current.korean}</span>
+              <span lang="ko" className="text-4xl font-bold tracking-tight text-[var(--text)]">{current.korean}</span>
               <SpeakerButton word={current} speed={speed} filled />
             </div>
-            {current.romanization && <p className="mt-1 text-[var(--dim)]">[{current.romanization}]</p>}
+            {current.pronunciation && (
+              <p lang="ko" className="mt-1 text-sm font-medium text-[var(--accent)]">[{current.pronunciation}]</p>
+            )}
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+              <span className="text-base font-medium text-[var(--text)]">{current.chinese}</span>
+              {current.etymology && (
+                <span className="rounded-full bg-[var(--fill)] px-2.5 py-0.5 text-xs text-[var(--dim)]">
+                  {current.etymology}
+                </span>
+              )}
+            </div>
+            {current.romanization && <p className="mt-1 text-xs text-[var(--dim)]">[{current.romanization}]</p>}
+
+            <CollocationsBlock raw={current.collocations} speed={speed} />
+
             {current.exampleKo && (
               <div className="mt-4 rounded-[16px] bg-[var(--fill)] p-3.5 text-left">
                 <ExampleSentence ko={current.exampleKo} zh={current.exampleZh} speed={speed} />
+                <ShadowingBar compareText={current.exampleKo} speed={speed} />
               </div>
             )}
           </div>
@@ -1176,7 +2011,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
               认识
             </Press>
           </div>
-          <p className="mt-2.5 text-center text-xs text-[var(--dim)]">忘了→10 分钟后再来 · 模糊→原间隔 · 认识→间隔拉长</p>
+          <p className="mt-2.5 text-center text-xs text-[var(--dim)]">忘了→本轮末尾再考 · 模糊→原间隔 · 认识→间隔拉长</p>
         </>
       )}
     </div>
@@ -1194,14 +2029,19 @@ function LibraryView({
 }) {
   const queryClient = useQueryClient();
   const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<LibraryFilter>("all");
   const [showAdd, setShowAdd] = useState(false);
   const [newKorean, setNewKorean] = useState("");
   const [newChinese, setNewChinese] = useState("");
   const [addError, setAddError] = useState("");
+
+  // Fetch once and filter client-side: IME composition for Korean stays
+  // instantaneous with zero redundant RPC round-trips.
   const words = useQuery({
-    queryKey: ["words", query],
-    queryFn: () => api.listWords({ query }),
+    queryKey: ["words", ""],
+    queryFn: () => api.listWords({ query: "" }),
   });
+
   const add = useMutation({
     mutationFn: () => api.addWord({ korean: newKorean.trim(), chinese: newChinese.trim() }),
     onSuccess: (res) => {
@@ -1218,18 +2058,66 @@ function LibraryView({
     onError: () => setAddError("添加失败，请重试"),
   });
 
-  const list = words.data?.words ?? [];
+  const all = words.data?.words ?? [];
+  const counts = useMemo(
+    () => ({
+      all: all.length,
+      due: all.filter((w) => w.due).length,
+      mastered: all.filter((w) => w.stage >= MASTERED_STAGE).length,
+    }),
+    [all],
+  );
+
+  const list = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return all.filter((w) => {
+      if (filter === "due" && !w.due) return false;
+      if (filter === "mastered" && w.stage < MASTERED_STAGE) return false;
+      if (!q) return true;
+      return (
+        w.korean.toLowerCase().includes(q) ||
+        w.chinese.includes(q) ||
+        w.romanization.toLowerCase().includes(q) ||
+        w.etymology.toLowerCase().includes(q)
+      );
+    });
+  }, [all, filter, query]);
+
+  const exportTsv = () => {
+    if (all.length === 0) return;
+    const tsv = buildAnkiTsv(all);
+    const url = URL.createObjectURL(new Blob([tsv], { type: "text/tab-separated-values;charset=utf-8" }));
+    const a = document.createElement("a");
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    a.href = url;
+    a.download = `拍照学韩语-词库-${today}.tsv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   return (
     <div>
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <h2 className="text-[34px] font-bold leading-tight tracking-tight text-[var(--text)]">词库</h2>
-        <Press
-          onClick={() => setShowAdd((v) => !v)}
-          className="glass-tinted flex h-10 items-center gap-1 rounded-full bg-[var(--accent)] px-4 font-medium text-white"
-        >
-          <Plus size={17} strokeWidth={2.5} /> 手动加词
-        </Press>
+        <div className="flex items-center gap-2">
+          {all.length > 0 && (
+            <Press
+              onClick={exportTsv}
+              ariaLabel="导出 Anki TSV 词表"
+              className="glass-plain flex h-10 items-center gap-1 rounded-full bg-[var(--surface)] px-3.5 text-sm font-medium text-[var(--text)]"
+            >
+              <Download size={15} /> 导出
+            </Press>
+          )}
+          <Press
+            onClick={() => setShowAdd((v) => !v)}
+            className="glass-tinted flex h-10 items-center gap-1 rounded-full bg-[var(--accent)] px-4 font-medium text-white"
+          >
+            <Plus size={17} strokeWidth={2.5} /> 加词
+          </Press>
+        </div>
       </div>
 
       {showAdd && (
@@ -1250,7 +2138,7 @@ function LibraryView({
               <input {...FIELDS.addWord.korean} aria-label="韩语词" placeholder="如 냉장고" className={formInputCls} value={newKorean} onChange={(e) => setNewKorean(e.target.value)} />
             </FormRow>
             <FormRow label="中文意思">
-              <input {...FIELDS.addWord.chinese} aria-label="中文意思（可空，自动补全）" placeholder="可空，自动补全例句" className={formInputCls} value={newChinese} onChange={(e) => setNewChinese(e.target.value)} />
+              <input {...FIELDS.addWord.chinese} aria-label="中文意思（可空，自动补全）" placeholder="可空，自动补全词源与例句" className={formInputCls} value={newChinese} onChange={(e) => setNewChinese(e.target.value)} />
             </FormRow>
           </FormGroup>
           {addError && <p role="alert" className="mt-2.5 text-sm text-[var(--danger)]">{addError}</p>}
@@ -1259,7 +2147,7 @@ function LibraryView({
             disabled={add.isPending}
             className="glass-tinted mt-3 flex h-12 w-full items-center justify-center rounded-full bg-[var(--accent)] font-semibold text-white"
           >
-            {add.isPending ? "补全例句中…" : "加入词库"}
+            {add.isPending ? "补全词源与例句中…" : "加入词库"}
           </Press>
         </form>
       )}
@@ -1268,10 +2156,26 @@ function LibraryView({
         <SearchField value={query} onChange={setQuery} />
       </div>
 
+      {all.length > 0 && (
+        <div className="mt-3">
+          <Segmented
+            variant="small"
+            ariaLabel="词库筛选"
+            value={filter}
+            onChange={setFilter}
+            options={[
+              { value: "all", label: `全部 ${counts.all}` },
+              { value: "due", label: `待复习 ${counts.due}` },
+              { value: "mastered", label: `已掌握 ${counts.mastered}` },
+            ]}
+          />
+        </div>
+      )}
+
       {words.isPending && <p className="py-12 text-center text-[var(--dim)]">加载中…</p>}
       {words.data && list.length === 0 && (
         <p className="py-12 text-center text-[var(--dim)]">
-          {query ? "没搜到这个词" : "词库还是空的，去拍第一张照片吧"}
+          {query ? "没搜到这个词" : filter === "due" ? "目前没有待复习的词" : filter === "mastered" ? "还没有已掌握的词，继续复习吧" : "词库还是空的，去拍第一张照片吧"}
         </p>
       )}
       {list.length > 0 && (
@@ -1284,22 +2188,16 @@ function LibraryView({
                 aria-label={`查看 ${w.korean}`}
                 className="flex min-w-0 flex-1 items-center gap-3 py-0.5 text-left"
               >
-                {w.photoUrl ? (
-                  <img src={w.photoUrl} alt="" className="h-12 w-12 shrink-0 rounded-[12px] object-cover" />
-                ) : (
-                  <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[12px] bg-[var(--fill)] text-[var(--dim)]">
-                    <BookOpen size={20} />
-                  </span>
-                )}
+                <AnchorThumb word={w} sizeClass="h-12 w-12" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-lg font-semibold text-[var(--text)]">
+                  <span lang="ko" className="block truncate text-lg font-semibold text-[var(--text)]">
                     {w.korean}
                     <span className="ml-2 text-sm font-normal text-[var(--dim)]">{w.chinese}</span>
                   </span>
                   <span className="mt-0.5 flex items-center gap-2 text-sm text-[var(--dim)]">
                     <StageDots stage={w.stage} />
                     <span className={w.due ? "font-semibold text-[var(--accent)]" : ""}>{nextReviewLabel(w)}</span>
-                    {w.photoCount > 1 && <span>· {w.photoCount} 张照片</span>}
+                    {w.etymology && <span className="truncate">· {w.etymology}</span>}
                   </span>
                 </span>
               </button>
@@ -1314,19 +2212,12 @@ function LibraryView({
 
 // ---------- app ----------
 
-type PendingUpload = {
-  dataBase64: string;
-  mimeType: string;
-  width: number;
-  height: number;
-  previewUrl: string;
-};
-
 export function App() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("photos");
   const [photoId, setPhotoId] = useState<number | null>(null);
   const [selectedWordId, setSelectedWordId] = useState<number | null>(null);
+  const [selectedPhotoContextId, setSelectedPhotoContextId] = useState<number | null>(null);
   const [speed, setSpeedState] = useState<number>(() => {
     const saved = Number(localStorage.getItem("tts-speed"));
     return saved === 0.7 ? 0.7 : 1;
@@ -1337,8 +2228,17 @@ export function App() {
     applySpeechRate(s);
   };
   const speechStatus = useSpeechStatus();
-  const [pending, setPending] = useState<PendingUpload | null>(null);
-  const [uploadError, setUploadError] = useState("");
+  const [pending, setPending] = useState<PendingUpload | null>(() => loadPendingFromStorage());
+  const [uploadError, setUploadError] = useState(() => {
+    try {
+      return sessionStorage.getItem(PENDING_STORAGE_KEY)
+        ? "上次照片还没识别完成，可以直接点重试"
+        : "";
+    } catch {
+      return "";
+    }
+  });
+  const [analyzeStep, setAnalyzeStep] = useState(0);
   const [analyzeNotice, setAnalyzeNotice] = useState("");
   const cameraRef = useRef<HTMLInputElement>(null);
   const albumRef = useRef<HTMLInputElement>(null);
@@ -1355,6 +2255,14 @@ export function App() {
       ? (allWords.data?.words.find((w) => w.id === selectedWordId) ?? null)
       : null;
 
+  // Revoke object URLs whenever pending photo is replaced or cleared.
+  useEffect(() => {
+    const url = pending?.previewUrl;
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [pending?.previewUrl]);
+
   const analyze = useMutation({
     mutationFn: (p: PendingUpload) =>
       api.analyzePhoto({
@@ -1369,6 +2277,7 @@ export function App() {
         return;
       }
       setUploadError("");
+      savePendingToStorage(null);
       setPending(null);
       setAnalyzeNotice(
         res.knownWordCount > 0
@@ -1379,8 +2288,22 @@ export function App() {
       setTab("photos");
       setPhotoId(res.photoId);
     },
-    onError: () => setUploadError("识别失败，网络中断的话照片还在，点重试即可"),
+    onError: () => setUploadError("识别失败，照片已暂存，点重试即可"),
   });
+
+  // Gentle staged progress copy while waiting ~20s for vision inference.
+  useEffect(() => {
+    if (!analyze.isPending) {
+      setAnalyzeStep(0);
+      return;
+    }
+    const t1 = window.setTimeout(() => setAnalyzeStep(1), 4000);
+    const t2 = window.setTimeout(() => setAnalyzeStep(2), 11000);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [analyze.isPending]);
 
   async function handleFile(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -1389,6 +2312,12 @@ export function App() {
     setUploadError("");
     try {
       const compressed = await compressImage(file);
+      savePendingToStorage({
+        dataBase64: compressed.dataBase64,
+        mimeType: compressed.mimeType,
+        width: compressed.width,
+        height: compressed.height,
+      });
       setPending(compressed);
       analyze.mutate(compressed);
     } catch {
@@ -1402,14 +2331,18 @@ export function App() {
   // Selected word may come from photo detail before library query loads;
   // fall back to a snapshot passed through onWord.
   const [wordSnapshot, setWordSnapshot] = useState<Word | null>(null);
-  const openWord = (w: Word) => {
+  const openWord = (w: Word, fromPhotoId: number | null = null) => {
     setWordSnapshot(w);
     setSelectedWordId(w.id);
+    setSelectedPhotoContextId(fromPhotoId);
   };
   const sheetWord = selectedWord ?? wordSnapshot;
 
   useEffect(() => {
-    if (selectedWordId == null) setWordSnapshot(null);
+    if (selectedWordId == null) {
+      setWordSnapshot(null);
+      setSelectedPhotoContextId(null);
+    }
   }, [selectedWordId]);
 
   const navLabel = (icon: ReactNode, text: string, badge?: number) => (
@@ -1445,13 +2378,13 @@ export function App() {
                 setPhotoId(null);
                 setAnalyzeNotice("");
               }}
-              onWord={openWord}
+              onWord={(w, fromPhotoId) => openWord(w, fromPhotoId)}
             />
           </>
         ) : tab === "review" ? (
           <ReviewView speed={speed} setSpeed={setSpeed} />
         ) : tab === "library" ? (
-          <LibraryView speed={speed} onWord={openWord} />
+          <LibraryView speed={speed} onWord={(w) => openWord(w, null)} />
         ) : (
           <div>
             <div className="flex items-end justify-between gap-3">
@@ -1459,7 +2392,7 @@ export function App() {
                 <h1 className="text-[34px] font-bold leading-tight tracking-tight text-[var(--text)]">拍照学韩语</h1>
                 <p className="mt-1 text-sm text-[var(--dim)]">
                   {home.data
-                    ? `已攒 ${home.data.totalWords} 个词 · 今日待复习 ${dueCount} 个${home.data.masteredCount > 0 ? ` · 已掌握 ${home.data.masteredCount} 个` : ""}`
+                    ? `已攒 ${home.data.totalWords} 个词 · 待复习 ${dueCount} 个${home.data.masteredCount > 0 ? ` · 已掌握 ${home.data.masteredCount} 个` : ""}`
                     : "看到什么拍什么，单词绑实物"}
                 </p>
               </div>
@@ -1483,7 +2416,7 @@ export function App() {
                   {analyze.isPending ? (
                     <>
                       <Loader2 size={36} className="animate-spin" />
-                      <p className="text-base font-medium">正在识别物品、配韩语标签…</p>
+                      <p className="text-base font-medium">{ANALYZE_STAGES[analyzeStep] ?? ANALYZE_STAGES[0]}</p>
                       <p className="text-sm opacity-80">大约需要 20 秒</p>
                     </>
                   ) : (
@@ -1501,6 +2434,7 @@ export function App() {
                         </Press>
                         <Press
                           onClick={() => {
+                            savePendingToStorage(null);
                             setPending(null);
                             setUploadError("");
                           }}
@@ -1545,7 +2479,7 @@ export function App() {
               <div className="py-12 text-center">
                 <p className="text-lg font-medium text-[var(--text)]">还没有照片</p>
                 <p className="mx-auto mt-2 max-w-xs leading-relaxed text-[var(--dim)]">
-                  在宿舍、公司、路上看到不认识的东西就拍一张，韩语标签会钉在实物上，还能听发音、跟读例句。
+                  在宿舍、公司、路上看到不认识的东西就拍一张，韩语标签会钉在实物上，还能听发音、跟读对比。
                 </p>
               </div>
             )}
@@ -1604,7 +2538,7 @@ export function App() {
         />
       </nav>
 
-      {speechStatus.kind !== "idle" && (
+      {(speechStatus.kind === "loading" || speechStatus.kind === "error") && (
         <div
           role="status"
           aria-live="polite"
@@ -1632,6 +2566,7 @@ export function App() {
         <WordSheet
           key={sheetWord.id}
           word={sheetWord}
+          photoContextId={selectedPhotoContextId}
           speed={speed}
           setSpeed={setSpeed}
           onClose={() => setSelectedWordId(null)}
