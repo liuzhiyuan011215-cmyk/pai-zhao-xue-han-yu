@@ -1,13 +1,18 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, asc, desc, eq, inArray, lte, sql } from "drizzle-orm";
 import { speechContracts } from "@space/privileged";
+import { scheduleAllGrades, scheduleWord } from "./fsrs";
 import * as schema from "./schema";
 
-// SRS intervals in days by stage (0→1d, 1→3d, 2→7d, 3→14d, 4→30d, 5→60d).
-// Stage 5 means the word passed the 30-day review and is considered mastered.
-const INTERVAL_DAYS = [1, 3, 7, 14, 30, 60];
+// Stage 5 corresponds to FSRS stability >= 30 days (mastered).
 const MASTERED_STAGE = 5;
-const DAY_MS = 24 * 60 * 60 * 1000;
+
+const nextIntervalsOut = z.object({
+  forgot: z.string(),
+  fuzzy: z.string(),
+  known: z.string(),
+  easy: z.string(),
+});
 
 const wordOut = z.object({
   id: z.number(),
@@ -25,6 +30,10 @@ const wordOut = z.object({
   w: z.number().nullable(),
   h: z.number().nullable(),
   stage: z.number(),
+  stability: z.number(),
+  difficulty: z.number(),
+  lapses: z.number(),
+  nextIntervals: nextIntervalsOut,
   due: z.boolean(),
   nextReviewAt: z.string(),
   reviewCount: z.number(),
@@ -67,24 +76,6 @@ function cleanPronunciation(korean: string, pronunciation: string | undefined): 
   return koreanKey(p) === koreanKey(korean) ? "" : p;
 }
 
-function computeNextReview(
-  currentStage: number,
-  grade: "forgot" | "fuzzy" | "known",
-  now: number,
-): { stage: number; nextReviewAt: number } {
-  const maxStage = INTERVAL_DAYS.length - 1;
-  if (grade === "forgot") {
-    return { stage: 0, nextReviewAt: now + 10 * 60 * 1000 };
-  }
-  if (grade === "fuzzy") {
-    const idx = Math.max(0, Math.min(currentStage - 1, maxStage));
-    return { stage: currentStage, nextReviewAt: now + (INTERVAL_DAYS[idx] ?? 1) * DAY_MS };
-  }
-  const intervalIdx = Math.max(0, Math.min(currentStage, maxStage));
-  const nextStage = Math.min(currentStage + 1, maxStage);
-  return { stage: nextStage, nextReviewAt: now + (INTERVAL_DAYS[intervalIdx] ?? 1) * DAY_MS };
-}
-
 function toWordOut(
   row: WordRow,
   anchor: AnchorRow | null,
@@ -92,6 +83,7 @@ function toWordOut(
   photoCount: number,
   now: number,
 ) {
+  const preview = scheduleAllGrades(row, now);
   return {
     id: row.id,
     photoId: anchor?.photoId ?? null,
@@ -108,6 +100,15 @@ function toWordOut(
     w: anchor?.w ?? null,
     h: anchor?.h ?? null,
     stage: row.stage,
+    stability: row.stability,
+    difficulty: row.difficulty,
+    lapses: row.lapses,
+    nextIntervals: {
+      forgot: preview.forgot.label,
+      fuzzy: preview.fuzzy.label,
+      known: preview.known.label,
+      easy: preview.easy.label,
+    },
     due: row.nextReviewAt.getTime() <= now,
     nextReviewAt: row.nextReviewAt.toISOString(),
     reviewCount: row.reviewCount,
@@ -669,29 +670,58 @@ export const Actions = {
   }),
 
   gradeWord: defineAction({
-    description: "Grades a reviewed word (forgot / fuzzy / known) and schedules its next spaced review.",
+    description:
+      "Grades a reviewed word using Anki's open-source FSRS-5 scheduler (forgot / fuzzy / known / easy) and schedules its next review.",
     request: z.object({
       wordId: z.number().int().positive(),
-      grade: z.enum(["forgot", "fuzzy", "known"]),
+      grade: z.enum(["forgot", "fuzzy", "known", "easy"]),
     }),
-    response: z.object({ ok: z.boolean(), nextReviewAt: z.string().nullable() }),
+    response: z.object({
+      ok: z.boolean(),
+      nextReviewAt: z.string().nullable(),
+      nextIntervals: nextIntervalsOut.nullable(),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const [row] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
-      if (!row) return { ok: false, nextReviewAt: null };
+      if (!row) return { ok: false, nextReviewAt: null, nextIntervals: null };
       const now = Date.now();
-      const { stage, nextReviewAt } = computeNextReview(row.stage, args.grade, now);
+      const next = scheduleWord(row, args.grade, now);
+      const lastReviewedAt = new Date(now);
       await db
         .update(schema.words)
         .set({
-          stage,
-          nextReviewAt: new Date(nextReviewAt),
-          lastReviewedAt: new Date(now),
+          stage: next.stage,
+          stability: next.stability,
+          difficulty: next.difficulty,
+          lapses: next.lapses,
+          nextReviewAt: new Date(next.nextReviewAt),
+          lastReviewedAt,
           reviewCount: row.reviewCount + 1,
         })
         .where(eq(schema.words.id, args.wordId));
+      const updatedPreview = scheduleAllGrades(
+        {
+          stability: next.stability,
+          difficulty: next.difficulty,
+          lapses: next.lapses,
+          stage: next.stage,
+          reviewCount: row.reviewCount + 1,
+          lastReviewedAt,
+        },
+        now,
+      );
       ctx.invalidateQueries();
-      return { ok: true, nextReviewAt: new Date(nextReviewAt).toISOString() };
+      return {
+        ok: true,
+        nextReviewAt: new Date(next.nextReviewAt).toISOString(),
+        nextIntervals: {
+          forgot: updatedPreview.forgot.label,
+          fuzzy: updatedPreview.fuzzy.label,
+          known: updatedPreview.known.label,
+          easy: updatedPreview.easy.label,
+        },
+      };
     },
   }),
 

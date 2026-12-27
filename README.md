@@ -3,7 +3,7 @@
 Muse web artifact（TypeScript Space）的源码快照，导出于 2026-12-27，供外部模型审阅/改进后回灌。
 
 拍照上传生活照片，AI 识别实物并钉上韩语标签（韩语词 + 音变读音 + 中文意思 + 汉字词/词源拆解 + 常用搭配 + 罗马音 + 例句），
-支持服务端 TTS 发音播放、例句点词念到下个标点、前端录音跟读对比、点图补标、间隔复习（1/3/7/14/30/60 天）与 Anki TSV 导出。
+支持服务端 TTS 发音播放、例句点词念到下个标点、前端录音跟读对比、点图补标、Anki 开源 FSRS-5 动态间隔复习与 Anki TSV 导出。
 同一个韩语词全局只存一条：重复拍到同一物件只新增照片锚点，不重复建词、不重复排复习。
 
 ## 结构
@@ -11,10 +11,11 @@ Muse web artifact（TypeScript Space）的源码快照，导出于 2026-12-27，
 - `client/src/App.tsx` — 全部前端 UI（照片 / 复习 / 词库三页，液态玻璃风格、标签防重叠避让、点图补标、跟读对比）
 - `client/src/components/liquid-glass/` — 液态玻璃组件（WebGL2 真折射）
 - `client/src/theme.css` — 设计 token（黑白 + iOS 蓝，深浅色）
-- `server/src/actions.ts` — 全部服务端 action（识别、点图补标、锚点移除、词库、复习、TTS 缓存）
-- `server/src/schema.ts` — Drizzle schema：`photos` / `words`（korean_key 唯一，含音变/词源/搭配字段）/ `word_anchors`
+- `server/src/actions.ts` — 全部服务端 action（识别、点图补标、锚点移除、词库、FSRS 复习、TTS 缓存）
+- `server/src/fsrs.ts` — 零依赖 Anki 开源 FSRS-5 记忆调度核心（官方 19 参数、90% 留存率、4 档间隔预告）
+- `server/src/schema.ts` — Drizzle schema：`photos` / `words`（korean_key 唯一，含音变/词源/搭配与 FSRS 状态）/ `word_anchors`
 - `server/src/privileged.ts` — 特权能力声明（韩语 TTS 合成）
-- `drizzle/` — SQL 迁移（0003 重复词合并，0004 新增音变/词源/搭配，0005 新增锚点 `w/h` 裁切框用于贴纸墙）
+- `drizzle/` — SQL 迁移（0003 重复词合并，0004 音变/词源/搭配，0005 锚点裁切框，0006 FSRS 字段）
 - `DATA-PLAN.md` — 数据与设计决策记录（识别、TTS、去重算法的来龙去脉）
 - `space.json` / `package.json` — Muse artifact 元数据与依赖
 

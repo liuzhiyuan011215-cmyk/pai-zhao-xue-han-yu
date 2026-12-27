@@ -28,8 +28,12 @@ export const words = sqliteTable("words", {
   collocations: text("collocations").notNull().default(""),
   exampleKo: text("example_ko").notNull(),
   exampleZh: text("example_zh").notNull(),
-  // SRS stage: index into INTERVAL_DAYS; stage 5 = mastered (30d+)
+  // Derived mastery tier 0..5 from FSRS stability (stage 5 = stability >= 30d).
   stage: integer("stage").notNull().default(0),
+  // FSRS-5 memory state: stability (days until 90% retrievability), difficulty (1..10), lapses.
+  stability: real("stability").notNull().default(0),
+  difficulty: real("difficulty").notNull().default(0),
+  lapses: integer("lapses").notNull().default(0),
   nextReviewAt: integer("next_review_at", { mode: "timestamp_ms" }).notNull(),
   lastReviewedAt: integer("last_reviewed_at", { mode: "timestamp_ms" }),
   reviewCount: integer("review_count").notNull().default(0),

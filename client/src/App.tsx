@@ -2014,13 +2014,13 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
   const [error, setError] = useState("");
 
   const grade = useMutation({
-    mutationFn: async (g: "forgot" | "fuzzy" | "known") => {
+    mutationFn: async (g: "forgot" | "fuzzy" | "known" | "easy") => {
       const current = session?.[index];
       if (!current) throw new Error("没有正在复习的词");
       const res = await api.gradeWord({ wordId: current.id, grade: g });
       return { res, grade: g, word: current };
     },
-    onSuccess: ({ grade: g, word }) => {
+    onSuccess: ({ res, grade: g, word }) => {
       setError("");
       setDoneCount((c) => c + 1);
       setRevealed(false);
@@ -2028,8 +2028,11 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
       if (g === "forgot") {
         const seen = requeuedCounts[word.id] ?? 0;
         if (seen < 2) {
+          const refreshed = res.nextIntervals
+            ? { ...word, nextIntervals: res.nextIntervals }
+            : word;
           setRequeuedCounts((prev) => ({ ...prev, [word.id]: seen + 1 }));
-          setSession((prev) => (prev ? [...prev, word] : prev));
+          setSession((prev) => (prev ? [...prev, refreshed] : prev));
           setRequeueNotice(`「${word.korean}」已排到本轮末尾再记一次`);
         } else {
           setRequeueNotice("");
@@ -2225,18 +2228,41 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
             )}
           </div>
           {error && <p role="alert" className="mt-3 text-center text-sm text-[var(--danger)]">{error}</p>}
-          <div className="mt-4 grid grid-cols-3 gap-2">
-            <Press disabled={grade.isPending} onClick={() => grade.mutate("forgot")} className="glass-plain h-12 rounded-full bg-[var(--surface)] font-medium text-[var(--text)]">
-              忘了
+          <div className="mt-4 grid grid-cols-4 gap-2">
+            <Press
+              disabled={grade.isPending}
+              onClick={() => grade.mutate("forgot")}
+              className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--danger)]"
+            >
+              <span className="text-[15px] font-semibold leading-tight">忘了</span>
+              <span className="mt-0.5 text-[11px] opacity-80">{current.nextIntervals.forgot}</span>
             </Press>
-            <Press disabled={grade.isPending} onClick={() => grade.mutate("fuzzy")} className="glass-plain h-12 rounded-full bg-[var(--surface)] font-medium text-[var(--text)]">
-              模糊
+            <Press
+              disabled={grade.isPending}
+              onClick={() => grade.mutate("fuzzy")}
+              className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--text)]"
+            >
+              <span className="text-[15px] font-medium leading-tight">模糊</span>
+              <span className="mt-0.5 text-[11px] text-[var(--dim)]">{current.nextIntervals.fuzzy}</span>
             </Press>
-            <Press disabled={grade.isPending} onClick={() => grade.mutate("known")} className="glass-tinted h-12 rounded-full bg-[var(--accent)] font-semibold text-white">
-              认识
+            <Press
+              disabled={grade.isPending}
+              onClick={() => grade.mutate("known")}
+              className="glass-tinted flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--accent)] text-white"
+            >
+              <span className="text-[15px] font-semibold leading-tight">认识</span>
+              <span className="mt-0.5 text-[11px] opacity-90">{current.nextIntervals.known}</span>
+            </Press>
+            <Press
+              disabled={grade.isPending}
+              onClick={() => grade.mutate("easy")}
+              className="glass-plain flex h-14 flex-col items-center justify-center rounded-[20px] bg-[var(--surface)] text-[var(--accent)]"
+            >
+              <span className="text-[15px] font-medium leading-tight">简单</span>
+              <span className="mt-0.5 text-[11px] opacity-80">{current.nextIntervals.easy}</span>
             </Press>
           </div>
-          <p className="mt-2.5 text-center text-xs text-[var(--dim)]">忘了→本轮末尾再考 · 模糊→原间隔 · 认识→间隔拉长</p>
+          <p className="mt-2.5 text-center text-xs text-[var(--dim)]">Anki FSRS-5 动态排期 · 目标记住率 90%</p>
         </>
       )}
     </div>

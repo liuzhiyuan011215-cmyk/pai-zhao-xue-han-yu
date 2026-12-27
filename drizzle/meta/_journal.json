@@ -36,6 +36,13 @@
       "when": 1798375200000,
       "tag": "0005_anchor_bbox",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798376400000,
+      "tag": "0006_fsrs_fields",
+      "breakpoints": true
     }
   ]
 }
