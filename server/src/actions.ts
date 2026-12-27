@@ -223,59 +223,78 @@ const WORD_FIELD_PROMPT = [
   "- example_ko / example_zh：一句自然的韩语例句（TOPIK 3-5 级难度，口语化、能直接在生活中用，例句里要用到这个词）和中文翻译",
 ].join("\n");
 
-async function findOrCreateWord(
-  ctx: Ctx,
-  item: z.infer<typeof wordFieldsSchema>,
-  existingByKey: Map<string, WordRow>,
-  now: Date,
-  originPhotoId: number | null = null,
-): Promise<{ row: WordRow; isNew: boolean }> {
+// Only immutable, unreferenced keys enter this retry list.
+async function cleanBlobs(ctx: Ctx, keys: string[]) {
   const db = ctx.db<typeof schema>();
-  const key = koreanKey(item.korean);
-  const cached = existingByKey.get(key);
-  if (cached) return { row: cached, isNew: false };
-
-  const [inserted] = await db
-    .insert(schema.words)
-    .values({
-      originPhotoId,
-      korean: item.korean.trim(),
-      koreanKey: key,
-      chinese: item.chinese.trim(),
-      romanization: item.romanization.trim(),
-      pronunciation: cleanPronunciation(item.korean, item.pronunciation),
-      etymology: item.etymology.trim(),
-      collocations: formatCollocations(item.collocations),
-      exampleKo: item.example_ko.trim(),
-      exampleZh: item.example_zh.trim(),
-      stage: 0,
-      nextReviewAt: now,
-      createdAt: now,
-    })
-    .onConflictDoNothing({ target: schema.words.koreanKey })
-    .returning();
-
-  if (inserted) {
-    existingByKey.set(key, inserted);
-    return { row: inserted, isNew: true };
-  }
-
-  const [existing] = await db.select().from(schema.words).where(eq(schema.words.koreanKey, key));
-  if (!existing) throw new Error("保存单词失败");
-  existingByKey.set(key, existing);
-  return { row: existing, isNew: false };
+  const pending = await db.select().from(schema.blobCleanup).limit(16);
+  const retry = new Set(pending.map((r) => r.blobKey));
+  for (const key of keys) if (key) retry.add(key);
+  await Promise.all([...retry].map(async (blobKey) => {
+    try {
+      await ctx.blobs.delete(blobKey);
+      if (pending.some((r) => r.blobKey === blobKey)) {
+        await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, blobKey));
+      }
+    } catch {
+      await db.insert(schema.blobCleanup).values({ blobKey }).onConflictDoNothing();
+    }
+  }));
 }
 
-// Speech cache key from content hash: same text+kind always maps to the
-// same blob. Word audio lives in muse-ko-v2: v1 word clips pronounced
-// isolated loanwords in English (쇼핑백 → "shopping bag") and must never
-// be served again. Sentence clips were fine and keep their v1 cache, so
-// examples stay instant.
-// Concurrent ensureSticker calls for the same word (e.g. phone + desktop
-// opening together, both running the one-time mug repair) share one
-// cutout instead of racing blob writes/deletes against each other.
-const stickerInflight = new Map<number, Promise<{ ok: boolean; stickerUrl: string | null; error: string | null }>>();
+const noAnchors = sql`NOT EXISTS (SELECT 1 FROM word_anchors WHERE word_id = words.id)`;
 
+async function removeNewWords(ctx: Ctx, photoId: number, ids: number[]) {
+  if (!ids.length) return false;
+  const removed = await ctx.db<typeof schema>().delete(schema.words).where(and(
+    inArray(schema.words.id, ids), eq(schema.words.originPhotoId, photoId),
+    eq(schema.words.reviewCount, 0), noAnchors,
+  )).returning({ key: schema.words.stickerBlobKey });
+  await cleanBlobs(ctx, removed.map((r) => r.key));
+  return removed.length > 0;
+}
+
+async function saveLabels(ctx: Ctx, photoId: number, items: z.infer<typeof identifiedItem>[]) {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  const added = await db.insert(schema.words).values(items.map((item) => ({
+    originPhotoId: photoId,
+    korean: item.korean.trim(),
+    koreanKey: koreanKey(item.korean),
+    chinese: item.chinese.trim(),
+    romanization: item.romanization.trim(),
+    pronunciation: cleanPronunciation(item.korean, item.pronunciation),
+    etymology: item.etymology.trim(),
+    collocations: formatCollocations(item.collocations),
+    exampleKo: item.example_ko.trim(),
+    exampleZh: item.example_zh.trim(),
+    stage: 0,
+    nextReviewAt: now,
+    createdAt: now,
+  }))).onConflictDoNothing({ target: schema.words.koreanKey }).returning({ id: schema.words.id });
+  try {
+    // Resolve both parents inside the write. A missing parent aborts the entire NOT NULL batch.
+    const anchors = await db.insert(schema.wordAnchors).values(items.map((item) => ({
+      wordId: sql`(SELECT id FROM words WHERE korean_key = ${koreanKey(item.korean)})`,
+      photoId: sql`(SELECT id FROM photos WHERE id = ${photoId})`,
+      x: Math.min(96, Math.max(4, item.x)),
+      y: Math.min(96, Math.max(4, item.y)),
+      w: item.w != null ? Math.min(100, Math.max(5, item.w)) : null,
+      h: item.h != null ? Math.min(100, Math.max(5, item.h)) : null,
+      createdAt: now,
+    }))).onConflictDoUpdate({
+      target: [schema.wordAnchors.wordId, schema.wordAnchors.photoId],
+      set: { x: sql`excluded.x`, y: sql`excluded.y`, w: sql`excluded.w`, h: sql`excluded.h` },
+    }).returning();
+    return { anchors, added };
+  } catch (err) {
+    await removeNewWords(ctx, photoId, added.map((r) => r.id));
+    throw err;
+  }
+}
+
+const stickerInflight = new Map<string, Promise<{ ok: boolean; stickerUrl: string | null; error: string | null }>>();
+
+// Keep the existing Korean word chunks on v2 and sentence clips on v1.
 async function speechBlobKey(text: string, kind: "word" | "sentence"): Promise<string> {
   const hashInput = kind === "word" ? `word:${text}` : text;
   let hash: string;
@@ -293,6 +312,35 @@ async function speechBlobKey(text: string, kind: "word" | "sentence"): Promise<s
     hash = `${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}-${hashInput.length}`;
   }
   return kind === "word" ? `tts/muse-ko-v2/${hash}.mp3` : `tts/muse-ko-v1/${hash}.mp3`;
+}
+
+const speechInflight = new Map<string, Promise<{ dataBase64: string; stored: boolean }>>();
+
+async function speechClip(ctx: Ctx, text: string, kind: "word" | "sentence") {
+  const key = await speechBlobKey(text, kind);
+  if (await ctx.blobs.head(key).catch(() => null)) {
+    const url = await ctx.blobs.getUrl(key).catch(() => null);
+    if (url) return { url, dataBase64: null, cached: true };
+  }
+  // Share bytes, never a different request's signed URL.
+  let task = speechInflight.get(key);
+  if (!task) {
+    task = (async () => {
+      const { dataBase64 } = await ctx.executePrivileged(privilegedContracts.synthesizeKoreanSpeech, { text, kind });
+      const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
+      if (!bytes.length) throw new Error("empty audio");
+      try {
+        await ctx.blobs.put(key, bytes, { contentType: "audio/mpeg" });
+        return { dataBase64, stored: true };
+      } catch {
+        return { dataBase64, stored: false };
+      }
+    })().finally(() => speechInflight.delete(key));
+    speechInflight.set(key, task);
+  }
+  const { dataBase64, stored } = await task;
+  const url = stored ? await ctx.blobs.getUrl(key).catch(() => null) : null;
+  return { url, dataBase64: url ? null : dataBase64, cached: false };
 }
 
 export const Actions = {
@@ -316,6 +364,7 @@ export const Actions = {
       totalWords: z.number(),
       dueCount: z.number(),
       masteredCount: z.number(),
+      nextDueAt: z.string().nullable(),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
@@ -333,6 +382,7 @@ export const Actions = {
           .select({
             totalWords: sql<number>`count(*)`,
             dueCount: sql<number>`COALESCE(SUM(CASE WHEN ${schema.words.nextReviewAt} <= ${now} THEN 1 ELSE 0 END), 0)`,
+            nextDueAt: sql<number | null>`min(case when ${schema.words.nextReviewAt} > ${now} then ${schema.words.nextReviewAt} end)`,
             masteredCount: sql<number>`COALESCE(SUM(CASE WHEN ${schema.words.stage} >= ${MASTERED_STAGE} THEN 1 ELSE 0 END), 0)`,
           })
           .from(schema.words),
@@ -368,6 +418,7 @@ export const Actions = {
         totalWords: Number(stats?.totalWords ?? 0),
         dueCount: Number(stats?.dueCount ?? 0),
         masteredCount: Number(stats?.masteredCount ?? 0),
+        nextDueAt: stats?.nextDueAt ? new Date(stats.nextDueAt).toISOString() : null,
       };
     },
   }),
@@ -440,7 +491,8 @@ export const Actions = {
     description:
       "Identifies objects in an uploaded photo and labels each with a Korean word; words already in the library are not duplicated — the photo only gains a label anchor for them.",
     request: z.object({
-      dataBase64: z.string().min(100),
+      uploadId: z.string().min(1).max(80),
+      dataBase64: z.string().min(100).max(12_000_000),
       mimeType: z.string(),
       width: z.number().int().positive().max(10000),
       height: z.number().int().positive().max(10000),
@@ -466,12 +518,21 @@ export const Actions = {
         return fail("只支持 JPG / PNG 照片");
       }
       const db = ctx.db<typeof schema>();
-      // Existing library, loaded before identification: the model is told
-      // recent words so it prefers new objects, and the full map guarantees
-      // no duplicate word row is ever inserted afterwards.
-      const existingRows = await db.select().from(schema.words).orderBy(desc(schema.words.id));
-      const existingByKey = new Map(existingRows.map((r) => [r.koreanKey, r]));
-      const knownList = existingRows.slice(0, 200).map((r) => r.korean);
+      const existingUpload = async () => {
+        const [photo] = await db.select().from(schema.photos).where(eq(schema.photos.uploadId, args.uploadId));
+        if (!photo) return null;
+        const rows = await db.select({ origin: schema.words.originPhotoId }).from(schema.wordAnchors)
+          .innerJoin(schema.words, eq(schema.words.id, schema.wordAnchors.wordId))
+          .where(eq(schema.wordAnchors.photoId, photo.id));
+        if (!rows.length) return fail("照片还在保存或标签已移除，请稍后再试");
+        const count = rows.filter((r) => r.origin === photo.id).length;
+        return { ok: true, photoId: photo.id, wordCount: rows.length, newWordCount: count,
+          knownWordCount: rows.length - count, error: null };
+      };
+      const saved = await existingUpload();
+      if (saved) return saved;
+      const knownList = (await db.select({ korean: schema.words.korean }).from(schema.words)
+        .orderBy(desc(schema.words.id)).limit(200)).map((r) => r.korean);
       let items: z.infer<typeof identifiedItem>[];
       try {
         const res = await ctx.inference.complete(
@@ -510,57 +571,28 @@ export const Actions = {
         return fail("没识别出可学的物品，换一张物品更清楚的照片试试");
       }
       const ext = args.mimeType === "image/png" ? "png" : "jpg";
-      const blobKey = `photos/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
+      const blobKey = `photos/${crypto.randomUUID()}.${ext}`;
       const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
       await ctx.blobs.put(blobKey, bytes, { contentType: args.mimeType });
-      let photoIdSaved: number | null = null;
       try {
-        const [photo] = await db
-          .insert(schema.photos)
-          .values({ blobKey, width: args.width, height: args.height })
-          .returning();
-        if (!photo) throw new Error("保存照片失败");
-        photoIdSaved = photo.id;
-        const now = new Date();
-        let newWordCount = 0;
-        let knownWordCount = 0;
-        const anchorValues: {
-          wordId: number;
-          photoId: number;
-          x: number;
-          y: number;
-          w: number | null;
-          h: number | null;
-          createdAt: Date;
-        }[] = [];
-        for (const it of items) {
-          const { row, isNew } = await findOrCreateWord(ctx, it, existingByKey, now, photo.id);
-          if (isNew) newWordCount += 1;
-          else knownWordCount += 1;
-          anchorValues.push({
-            wordId: row.id,
-            photoId: photo.id,
-            x: Math.min(96, Math.max(4, it.x)),
-            y: Math.min(96, Math.max(4, it.y)),
-            w: it.w != null ? Math.min(100, Math.max(5, it.w)) : null,
-            h: it.h != null ? Math.min(100, Math.max(5, it.h)) : null,
-            createdAt: now,
-          });
+        const [photo] = await db.insert(schema.photos)
+          .values({ blobKey, uploadId: args.uploadId, width: args.width, height: args.height })
+          .onConflictDoNothing({ target: schema.photos.uploadId }).returning();
+        if (!photo) {
+          await cleanBlobs(ctx, [blobKey]);
+          return (await existingUpload()) ?? fail("照片正在保存，请稍后重试");
         }
-        await db.insert(schema.wordAnchors).values(anchorValues).onConflictDoNothing();
+        const { added } = await saveLabels(ctx, photo.id, items);
         ctx.invalidateQueries();
-        return {
-          ok: true,
-          photoId: photo.id,
-          wordCount: items.length,
-          newWordCount,
-          knownWordCount,
-          error: null,
-        };
+        return { ok: true, photoId: photo.id, wordCount: items.length,
+          newWordCount: added.length, knownWordCount: items.length - added.length, error: null };
       } catch (err) {
-        if (photoIdSaved == null) {
-          await ctx.blobs.delete(blobKey).catch(() => undefined);
-        }
+        // An acknowledgement may be lost after the anchor batch commits.
+        await db.delete(schema.photos).where(and(eq(schema.photos.blobKey, blobKey),
+          sql`NOT EXISTS (SELECT 1 FROM word_anchors WHERE photo_id = photos.id)`));
+        const [owner] = await db.select({ id: schema.photos.id }).from(schema.photos)
+          .where(eq(schema.photos.blobKey, blobKey));
+        if (!owner) await cleanBlobs(ctx, [blobKey]);
         throw err;
       }
     },
@@ -615,36 +647,16 @@ export const Actions = {
       const key = koreanKey(item.korean);
       if (!key) return fail("没看清这里是什么，再点一次试试");
 
-      const existingRows = await db.select().from(schema.words).where(eq(schema.words.koreanKey, key));
-      const existingByKey = new Map(existingRows.map((r) => [r.koreanKey, r]));
+      const [present] = await db.select({ id: schema.photos.id }).from(schema.photos)
+        .where(eq(schema.photos.id, args.photoId));
+      if (!present) return fail("照片已移除");
+      const { anchors, added } = await saveLabels(ctx, args.photoId, [{ ...item, x: args.x, y: args.y }]);
+      const anchor = anchors[0];
+      if (!anchor) return fail("钉标签失败，请重试");
+      const [row] = await db.select().from(schema.words).where(eq(schema.words.id, anchor.wordId));
+      if (!row) return fail("词条已移除");
+      const isNew = added.length > 0;
       const now = new Date();
-      const { row, isNew } = await findOrCreateWord(ctx, item, existingByKey, now, args.photoId);
-
-      const cx = Math.min(96, Math.max(4, args.x));
-      const cy = Math.min(96, Math.max(4, args.y));
-      const cw = item.w != null ? Math.min(100, Math.max(5, item.w)) : null;
-      const ch = item.h != null ? Math.min(100, Math.max(5, item.h)) : null;
-      const [existingAnchor] = await db
-        .select()
-        .from(schema.wordAnchors)
-        .where(and(eq(schema.wordAnchors.photoId, args.photoId), eq(schema.wordAnchors.wordId, row.id)));
-
-      let anchor: AnchorRow;
-      if (existingAnchor) {
-        const [updated] = await db
-          .update(schema.wordAnchors)
-          .set({ x: cx, y: cy, w: cw, h: ch })
-          .where(eq(schema.wordAnchors.id, existingAnchor.id))
-          .returning();
-        anchor = updated ?? { ...existingAnchor, x: cx, y: cy, w: cw, h: ch };
-      } else {
-        const [inserted] = await db
-          .insert(schema.wordAnchors)
-          .values({ wordId: row.id, photoId: args.photoId, x: cx, y: cy, w: cw, h: ch, createdAt: now })
-          .returning();
-        if (!inserted) return fail("钉标签失败，请重试");
-        anchor = inserted;
-      }
 
       const [countRow] = await db
         .select({ count: sql<number>`count(*)` })
@@ -682,27 +694,12 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), wordDeleted: z.boolean().optional() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      await db
-        .delete(schema.wordAnchors)
-        .where(and(eq(schema.wordAnchors.photoId, args.photoId), eq(schema.wordAnchors.wordId, args.wordId)));
-      let wordDeleted = false;
-      if (args.discardIfNew) {
-        const [word] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
-        if (word && word.originPhotoId === args.photoId && word.reviewCount === 0) {
-          const [other] = await db
-            .select({ id: schema.wordAnchors.id })
-            .from(schema.wordAnchors)
-            .where(eq(schema.wordAnchors.wordId, args.wordId))
-            .limit(1);
-          if (!other) {
-            await db.delete(schema.words).where(eq(schema.words.id, args.wordId));
-            if (word.stickerBlobKey) {
-              await ctx.blobs.delete(word.stickerBlobKey).catch(() => undefined);
-            }
-            wordDeleted = true;
-          }
-        }
-      }
+      const [removed] = await db.delete(schema.wordAnchors)
+        .where(and(eq(schema.wordAnchors.photoId, args.photoId), eq(schema.wordAnchors.wordId, args.wordId)))
+        .returning({ wordId: schema.wordAnchors.wordId });
+      const wordDeleted = removed && args.discardIfNew
+        ? await removeNewWords(ctx, args.photoId, [removed.wordId])
+        : false;
       ctx.invalidateQueries();
       return { ok: true, wordDeleted };
     },
@@ -725,9 +722,6 @@ export const Actions = {
     }),
     privileged: [privilegedContracts.cutOutSticker],
     async handler(ctx, args) {
-      const inflight = stickerInflight.get(args.wordId);
-      if (inflight) return inflight;
-      const promise = (async () => {
       const fail = (error: string) => ({ ok: false, stickerUrl: null, error });
       if (args.mimeType !== "image/jpeg" && args.mimeType !== "image/png") {
         return fail("图片格式不支持");
@@ -745,52 +739,57 @@ export const Actions = {
         .from(schema.wordAnchors)
         .where(and(eq(schema.wordAnchors.photoId, args.photoId), eq(schema.wordAnchors.wordId, args.wordId)));
       if (!anchor) return fail("这个词不在这张照片上");
-      let dataBase64: string;
-      try {
-        ({ dataBase64 } = await ctx.executePrivileged(privilegedContracts.cutOutSticker, {
-          photoBase64: args.dataBase64,
-          mimeType: args.mimeType,
-          korean: word.korean,
-          chinese: word.chinese,
-          x: anchor.x,
-          y: anchor.y,
-        }));
-      } catch {
-        return fail("贴纸抠图失败，稍后再试");
-      }
-      const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
-      if (bytes.length === 0) return fail("贴纸抠图失败，稍后再试");
-      const blobKey = `stickers/word-${word.id}-${Date.now()}.png`;
-      // Fail soft: a read-only viewer (or a transient blob error) must not
-      // turn this background backfill into a 500; the crop badge stays and
-      // a later session retries.
-      try {
-        await ctx.blobs.put(blobKey, bytes, { contentType: "image/png" });
-        let stickerUrl: string | null = null;
-        for (let attempt = 0; attempt < 5 && !stickerUrl; attempt++) {
-          stickerUrl = await ctx.blobs.getUrl(blobKey).catch(() => null);
-          if (!stickerUrl) await new Promise((r) => setTimeout(r, 200));
+      const oldKey = word.stickerBlobKey;
+      const key = JSON.stringify([word.id, word.korean, word.chinese, oldKey, anchor.id, anchor.x, anchor.y]);
+      const inflight = stickerInflight.get(key);
+      if (inflight) return inflight;
+      const mimeType = args.mimeType;
+      const promise = (async () => {
+        const blobKey = `stickers/word-${word.id}-${crypto.randomUUID()}.png`;
+        let uploaded = false;
+        let committed = false;
+        try {
+          const { dataBase64 } = await ctx.executePrivileged(privilegedContracts.cutOutSticker, {
+            photoBase64: args.dataBase64, mimeType, korean: word.korean, chinese: word.chinese,
+            x: anchor.x, y: anchor.y,
+          });
+          const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
+          if (!bytes.length) return fail("贴纸抠图失败，稍后再试");
+          await ctx.blobs.put(blobKey, bytes, { contentType: "image/png" });
+          uploaded = true;
+          let stickerUrl: string | null = null;
+          for (let attempt = 0; attempt < 5 && !stickerUrl; attempt++) {
+            if (attempt) await new Promise((r) => setTimeout(r, 200));
+            stickerUrl = await ctx.blobs.getUrl(blobKey).catch(() => null);
+          }
+          if (!stickerUrl) return fail("贴纸读取失败，稍后再试");
+          const [updated] = await db.update(schema.words).set({ stickerBlobKey: blobKey }).where(and(
+            eq(schema.words.id, word.id), eq(schema.words.stickerBlobKey, oldKey),
+            eq(schema.words.korean, word.korean), eq(schema.words.chinese, word.chinese),
+            sql`EXISTS (SELECT 1 FROM word_anchors a JOIN photos p ON p.id = a.photo_id
+              WHERE a.id = ${anchor.id} AND a.word_id = ${word.id} AND a.photo_id = ${args.photoId}
+              AND a.x = ${anchor.x} AND a.y = ${anchor.y})`,
+          )).returning({ id: schema.words.id });
+          if (!updated) return fail("词条或照片已变化");
+          committed = true;
+          ctx.invalidateQueries();
+          await cleanBlobs(ctx, [oldKey]);
+          return { ok: true, stickerUrl, error: null };
+        } catch {
+          return fail("贴纸抠图失败，稍后再试");
+        } finally {
+          if (uploaded && !committed) {
+            const [owner] = await db.select({ id: schema.words.id }).from(schema.words)
+              .where(eq(schema.words.stickerBlobKey, blobKey));
+            if (!owner) await cleanBlobs(ctx, [blobKey]);
+          }
         }
-        if (!stickerUrl) return fail("贴纸抠图失败，稍后再试");
-        const oldKey = word.stickerBlobKey;
-        await db
-          .update(schema.words)
-          .set({ stickerBlobKey: blobKey })
-          .where(eq(schema.words.id, word.id));
-        if (oldKey && oldKey !== blobKey) {
-          await ctx.blobs.delete(oldKey).catch(() => undefined);
-        }
-        ctx.invalidateQueries();
-        return { ok: true, stickerUrl, error: null };
-      } catch {
-        return fail("贴纸抠图失败，稍后再试");
-      }
       })();
-      stickerInflight.set(args.wordId, promise);
+      stickerInflight.set(key, promise);
       try {
         return await promise;
       } finally {
-        stickerInflight.delete(args.wordId);
+        stickerInflight.delete(key);
       }
     },
   }),
@@ -1033,7 +1032,7 @@ export const Actions = {
       const [current] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
       if (!current) return { ok: false, error: "词条已删除" };
       const identityChanged = current.koreanKey !== key || current.chinese !== args.chinese;
-      await db
+      const [updated] = await db
         .update(schema.words)
         .set({
           korean: args.korean,
@@ -1047,10 +1046,11 @@ export const Actions = {
           exampleZh: args.exampleZh,
           ...(identityChanged ? { stickerBlobKey: "" } : {}),
         })
-        .where(eq(schema.words.id, args.wordId));
-      if (identityChanged && current.stickerBlobKey) {
-        await ctx.blobs.delete(current.stickerBlobKey).catch(() => undefined);
-      }
+        .where(and(eq(schema.words.id, args.wordId), eq(schema.words.koreanKey, current.koreanKey),
+          eq(schema.words.chinese, current.chinese), eq(schema.words.stickerBlobKey, current.stickerBlobKey)))
+        .returning({ id: schema.words.id });
+      if (!updated) return { ok: false, error: "词条已变化，请重新保存" };
+      if (identityChanged && current.stickerBlobKey) await cleanBlobs(ctx, [current.stickerBlobKey]);
       ctx.invalidateQueries();
       return { ok: true, error: null };
     },
@@ -1062,12 +1062,10 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const [word] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
+      const [word] = await db.delete(schema.words).where(eq(schema.words.id, args.wordId))
+        .returning({ key: schema.words.stickerBlobKey });
       await db.delete(schema.wordAnchors).where(eq(schema.wordAnchors.wordId, args.wordId));
-      await db.delete(schema.words).where(eq(schema.words.id, args.wordId));
-      if (word?.stickerBlobKey) {
-        await ctx.blobs.delete(word.stickerBlobKey).catch(() => undefined);
-      }
+      await cleanBlobs(ctx, [word?.key ?? ""]);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -1075,49 +1073,21 @@ export const Actions = {
 
   deletePhoto: defineAction({
     description:
-      "Deletes a photo and its labels; words that also appear in other photos stay in the library, words only on this photo are removed with it.",
+      "Deletes a photo and its labels; words that also appear in other photos stay in the library, only unreviewed photo-created words without remaining anchors are removed.",
     request: z.object({ photoId: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const [photo] = await db.select().from(schema.photos).where(eq(schema.photos.id, args.photoId));
-      const anchors = await db
-        .select()
-        .from(schema.wordAnchors)
-        .where(eq(schema.wordAnchors.photoId, args.photoId));
-      await db.delete(schema.wordAnchors).where(eq(schema.wordAnchors.photoId, args.photoId));
-      // Words left with no anchor anywhere came only from this photo.
-      const candidateIds = [...new Set(anchors.map((a) => a.wordId))];
-      if (candidateIds.length > 0) {
-        const remaining = await db
-          .select()
-          .from(schema.wordAnchors)
-          .where(inArray(schema.wordAnchors.wordId, candidateIds));
-        const stillAnchored = new Set(remaining.map((a) => a.wordId));
-        const orphanIds = candidateIds.filter((id) => !stillAnchored.has(id));
-        if (orphanIds.length > 0) {
-          // Only delete words that originated from a photo (NULL protects manual & pre-0008 legacy words).
-          const orphanWords = await db
-            .select({
-              id: schema.words.id,
-              originPhotoId: schema.words.originPhotoId,
-              stickerBlobKey: schema.words.stickerBlobKey,
-            })
-            .from(schema.words)
-            .where(inArray(schema.words.id, orphanIds));
-          const removable = orphanWords.filter((w) => w.originPhotoId != null);
-          if (removable.length > 0) {
-            await db.delete(schema.words).where(inArray(schema.words.id, removable.map((w) => w.id)));
-            await Promise.all(
-              removable
-                .filter((w) => Boolean(w.stickerBlobKey))
-                .map((w) => ctx.blobs.delete(w.stickerBlobKey).catch(() => undefined)),
-            );
-          }
-        }
-      }
-      await db.delete(schema.photos).where(eq(schema.photos.id, args.photoId));
-      if (photo) await ctx.blobs.delete(photo.blobKey).catch(() => undefined);
+      // Stop new pins before collecting the exact set of removed anchors.
+      const [photo] = await db.delete(schema.photos).where(eq(schema.photos.id, args.photoId))
+        .returning({ key: schema.photos.blobKey });
+      const anchors = await db.delete(schema.wordAnchors).where(eq(schema.wordAnchors.photoId, args.photoId))
+        .returning({ wordId: schema.wordAnchors.wordId });
+      const removed = anchors.length ? await db.delete(schema.words).where(and(
+        inArray(schema.words.id, anchors.map((a) => a.wordId)),
+        sql`${schema.words.originPhotoId} IS NOT NULL`, eq(schema.words.reviewCount, 0), noAnchors,
+      )).returning({ key: schema.words.stickerBlobKey }) : [];
+      await cleanBlobs(ctx, [photo?.key ?? "", ...removed.map((w) => w.key)]);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -1144,35 +1114,11 @@ export const Actions = {
     }),
     privileged: [privilegedContracts.synthesizeKoreanSpeech],
     async handler(ctx, args) {
-      const text = args.text.trim();
-      const kind = args.kind;
-      const blobKey = await speechBlobKey(text, kind);
-      const cached = await ctx.blobs.head(blobKey).catch(() => null);
-      if (cached) {
-        const url = await ctx.blobs.getUrl(blobKey).catch(() => null);
-        if (url) return { ok: true, url, dataBase64: null, error: null };
-        // Fall through and re-synthesize inline rather than 500.
-      }
-      let dataBase64: string;
       try {
-        ({ dataBase64 } = await ctx.executePrivileged(
-          privilegedContracts.synthesizeKoreanSpeech,
-          { text, kind },
-        ));
+        const { url, dataBase64 } = await speechClip(ctx, args.text.trim(), args.kind);
+        return { ok: true, url, dataBase64, error: null };
       } catch {
         return { ok: false, url: null, dataBase64: null, error: "发音合成失败，检查网络后重试" };
-      }
-      const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
-      if (bytes.length === 0) {
-        return { ok: false, url: null, dataBase64: null, error: "发音合成失败，稍后再点一次" };
-      }
-      // Cache best-effort. A read-only viewer can't write blobs; that must
-      // not silence pronunciation, so fall back to inline audio.
-      try {
-        await ctx.blobs.put(blobKey, bytes, { contentType: "audio/mpeg" });
-        return { ok: true, url: await ctx.blobs.getUrl(blobKey), dataBase64: null, error: null };
-      } catch {
-        return { ok: true, url: null, dataBase64, error: null };
       }
     },
   }),
@@ -1204,19 +1150,10 @@ export const Actions = {
           const text = row.korean.trim();
           if (!text) continue;
           try {
-            const blobKey = await speechBlobKey(text, "word");
-            if (await ctx.blobs.head(blobKey).catch(() => null)) {
-              skipped += 1;
-              continue;
-            }
-            const { dataBase64 } = await ctx.executePrivileged(
-              privilegedContracts.synthesizeKoreanSpeech,
-              { text, kind: "word" as const },
-            );
-            const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
-            if (bytes.length === 0) throw new Error("empty audio");
-            await ctx.blobs.put(blobKey, bytes, { contentType: "audio/mpeg" });
-            warmed += 1;
+            const clip = await speechClip(ctx, text, "word");
+            if (clip.cached) skipped += 1;
+            else if (clip.url) warmed += 1;
+            else failed += 1;
           } catch {
             failed += 1;
           }

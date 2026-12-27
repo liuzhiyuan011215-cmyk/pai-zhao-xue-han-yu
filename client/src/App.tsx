@@ -487,7 +487,20 @@ function useSpeechStatus(): SpeechStatus {
 type SpeechKind = "word" | "sentence";
 
 const speechUrlCache = new Map<string, string>();
-const speechInflight = new Map<string, Promise<string>>();
+const speechInflight = new Map<string, Promise<string | Blob>>();
+const SPEECH_MEMORY_LIMIT = 40;
+
+function rememberSpeech(key: string, url: string) {
+  speechUrlCache.delete(key);
+  speechUrlCache.set(key, url);
+  if (speechUrlCache.size <= SPEECH_MEMORY_LIMIT) return;
+  for (const [oldKey, oldUrl] of speechUrlCache) {
+    if (oldUrl === speechAudio?.src || oldKey === key) continue;
+    speechUrlCache.delete(oldKey);
+    if (oldUrl.startsWith("blob:")) URL.revokeObjectURL(oldUrl);
+    break;
+  }
+}
 const speechKey = (text: string, kind: SpeechKind) => `${kind}:${text}`;
 
 // Audio bytes persist across sessions in Cache Storage, so a word heard
@@ -498,12 +511,12 @@ const SPEECH_CACHE_NAME = "pai-zhao-tts-v2";
 const speechCacheKey = (text: string, kind: SpeechKind) =>
   `https://tts.local/${kind}/${encodeURIComponent(text)}`;
 
-async function readSpeechCache(text: string, kind: SpeechKind): Promise<string | null> {
+async function readSpeechCache(text: string, kind: SpeechKind): Promise<Blob | null> {
   try {
     const cache = await caches.open(SPEECH_CACHE_NAME);
     const hit = await cache.match(speechCacheKey(text, kind));
     if (!hit) return null;
-    return URL.createObjectURL(await hit.blob());
+    return await hit.blob();
   } catch {
     return null;
   }
@@ -521,7 +534,7 @@ async function writeSpeechCache(text: string, kind: SpeechKind, blob: Blob) {
   }
 }
 
-function fetchSpeechUrl(text: string, kind: SpeechKind): Promise<string> {
+function fetchSpeechSource(text: string, kind: SpeechKind): Promise<string | Blob> {
   const key = speechKey(text, kind);
   const cached = speechUrlCache.get(key);
   if (cached) return Promise.resolve(cached);
@@ -549,15 +562,20 @@ function fetchSpeechUrl(text: string, kind: SpeechKind): Promise<string> {
     }
     if (!blob) throw new Error(res.error ?? "发音合成失败");
     void writeSpeechCache(text, kind, blob);
-    return URL.createObjectURL(blob);
-  })()
-    .then((url) => {
-      speechUrlCache.set(key, url);
-      return url;
-    })
-    .finally(() => speechInflight.delete(key));
+    return blob;
+  })().finally(() => speechInflight.delete(key));
   speechInflight.set(key, promise);
   return promise;
+}
+
+async function fetchSpeechUrl(text: string, kind: SpeechKind): Promise<string> {
+  const key = speechKey(text, kind);
+  const media = await fetchSpeechSource(text, kind);
+  const cached = speechUrlCache.get(key);
+  if (cached) return cached;
+  const url = typeof media === "string" ? media : URL.createObjectURL(media);
+  rememberSpeech(key, url);
+  return url;
 }
 
 // Prefetch warms the cache in the background with a small parallel pool:
@@ -568,44 +586,79 @@ const PREFETCH_CONCURRENCY = 4;
 let prefetchActive = 0;
 const prefetchQueue: Array<{ text: string; kind: SpeechKind }> = [];
 const prefetchQueued = new Set<string>();
+const backgroundWords = new Set<string>();
+const scheduledWords = new WeakSet<Word>();
+
+function warmLibrary(words: Word[]) {
+  words.forEach((word, i) => {
+    if (scheduledWords.has(word)) return;
+    scheduledWords.add(word);
+    if (i < 12) prefetchSpeech(word.korean, "word");
+    else if ("caches" in globalThis) backgroundWords.add(word.korean.trim());
+  });
+  pumpPrefetchQueue();
+}
 
 function pumpPrefetchQueue() {
-  while (prefetchActive < PREFETCH_CONCURRENCY && prefetchQueue.length > 0) {
+  while (prefetchActive < PREFETCH_CONCURRENCY) {
     const job = prefetchQueue.shift();
-    if (!job) break;
-    prefetchQueued.delete(speechKey(job.text, job.kind));
-    if (speechUrlCache.has(speechKey(job.text, job.kind))) continue;
+    const text = job?.text ?? backgroundWords.values().next().value;
+    if (text == null) return;
+    const kind = job?.kind ?? "word";
+    const key = speechKey(text, kind);
+    prefetchQueued.delete(key);
+    if (kind === "word") backgroundWords.delete(text);
+    if (speechUrlCache.has(key)) continue;
     prefetchActive += 1;
-    fetchSpeechUrl(job.text, job.kind)
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
-        prefetchActive -= 1;
-        pumpPrefetchQueue();
-      });
+    // Off-screen audio goes to Cache Storage without allocating a permanent object URL.
+    const request = job ? fetchSpeechUrl(text, kind) : fetchSpeechSource(text, kind);
+    void request.catch(() => undefined).finally(() => {
+      prefetchActive -= 1;
+      pumpPrefetchQueue();
+    });
   }
 }
 
-function prefetchSpeech(text: string, kind: SpeechKind = "sentence") {
+function prefetchSpeech(text: string, kind: SpeechKind = "sentence", priority = false) {
   const chunks = kind === "word" ? [text.trim()] : speechChunks(text);
   for (const chunk of chunks) {
     if (!chunk) continue;
     const key = speechKey(chunk, kind);
-    if (speechUrlCache.has(key) || speechInflight.has(key) || prefetchQueued.has(key)) continue;
+    if (speechUrlCache.has(key) || prefetchQueued.has(key)) continue;
     prefetchQueued.add(key);
-    prefetchQueue.push({ text: chunk, kind });
+    if (priority) prefetchQueue.unshift({ text: chunk, kind });
+    else prefetchQueue.push({ text: chunk, kind });
   }
   pumpPrefetchQueue();
 }
 
+// Keep the next screen warm without reloading an entire library on every query refresh.
+const visibleSpeech = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(
+  (entries) => {
+    for (const entry of entries) {
+      const word = (entry.target as HTMLElement).dataset.speech;
+      if (entry.isIntersecting && word) prefetchSpeech(word, "word", true);
+    }
+  },
+  { rootMargin: "240px" },
+);
+
+function observeSpeech(el: HTMLElement | null) {
+  if (!el || !visibleSpeech) return;
+  visibleSpeech.observe(el);
+  return () => visibleSpeech.unobserve(el);
+}
+
 let speechAudio: HTMLAudioElement | null = null;
+let speechRate = 1;
 let speechSeq = 0;
 
 function stopSpeech() {
   speechSeq += 1;
-  if (speechAudio) speechAudio.pause();
+  if (speechAudio) {
+    speechAudio.onended = null;
+    speechAudio.pause();
+  }
   if (speechStatus.kind !== "idle") setSpeechStatus({ kind: "idle", activeKey: null });
 }
 
@@ -641,6 +694,7 @@ function speak(
     return;
   }
 
+  speechRate = rate;
   const seq = ++speechSeq;
   if (!speechAudio) speechAudio = new Audio();
   const audio = speechAudio;
@@ -650,7 +704,7 @@ function speak(
   const playUrl = (url: string) => {
     if (audio.src !== url) audio.src = url;
     audio.currentTime = 0;
-    audio.playbackRate = rate;
+    audio.playbackRate = speechRate;
     return audio.play();
   };
 
@@ -661,7 +715,7 @@ function speak(
       return;
     }
     const nextChunk = parts[index + 1];
-    if (nextChunk) prefetchSpeech(nextChunk, kind);
+    if (nextChunk) prefetchSpeech(nextChunk, kind, true);
     audio.onended = () => {
       if (seq !== speechSeq) return;
       if (index + 1 < parts.length) playFrom(index + 1);
@@ -670,6 +724,7 @@ function speak(
 
     const cached = speechUrlCache.get(speechKey(chunk, kind));
     if (cached) {
+      rememberSpeech(speechKey(chunk, kind), cached);
       // Synchronous play inside the tap handler: iOS allows this.
       setSpeechStatus({ kind: "playing", activeKey: key });
       playUrl(cached).catch(() => {
@@ -713,35 +768,36 @@ function speak(
 }
 
 function applySpeechRate(rate: number) {
+  speechRate = rate;
   if (speechAudio && !speechAudio.paused) speechAudio.playbackRate = rate;
 }
 
 // ---------- image compression & pin-mark helpers ----------
 
 type PendingPayload = {
+  uploadId: string;
   dataBase64: string;
   mimeType: string;
   width: number;
   height: number;
 };
 
-type PendingUpload = PendingPayload & { previewUrl: string };
-
 function base64ToBlobUrl(dataBase64: string, mimeType: string): string {
   const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
   return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
 }
 
-function savePendingToStorage(p: PendingPayload | null) {
+function savePendingToStorage(p: PendingPayload | null): boolean {
   try {
     if (!p) sessionStorage.removeItem(PENDING_STORAGE_KEY);
     else sessionStorage.setItem(PENDING_STORAGE_KEY, JSON.stringify(p));
   } catch {
-    // Storage full or disabled; in-memory state still works.
+    return false;
   }
+  return true;
 }
 
-function loadPendingFromStorage(): PendingUpload | null {
+function loadPendingFromStorage(): PendingPayload | null {
   try {
     const raw = sessionStorage.getItem(PENDING_STORAGE_KEY);
     if (!raw) return null;
@@ -752,14 +808,14 @@ function loadPendingFromStorage(): PendingUpload | null {
       mimeType: parsed.mimeType,
       width: parsed.width,
       height: parsed.height,
-      previewUrl: base64ToBlobUrl(parsed.dataBase64, parsed.mimeType),
+      uploadId: parsed.uploadId || crypto.randomUUID(),
     };
   } catch {
     return null;
   }
 }
 
-async function compressImage(file: File): Promise<PendingUpload> {
+async function compressImage(file: File): Promise<PendingPayload> {
   const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
   try {
     const maxSide = 1280;
@@ -782,7 +838,7 @@ async function compressImage(file: File): Promise<PendingUpload> {
       mimeType: "image/jpeg",
       width,
       height,
-      previewUrl: URL.createObjectURL(blob),
+      uploadId: crypto.randomUUID(),
     };
   } finally {
     bitmap.close();
@@ -911,6 +967,9 @@ function pumpStickerQueue() {
       } catch {
         // Silent: the crop badge stays, next session retries.
       } finally {
+        if (word.photoUrl && !stickerQueue.some((job) => job.word.photoUrl === word.photoUrl)) {
+          photoBytesCache.delete(word.photoUrl);
+        }
         stickerRunning--;
         pumpStickerQueue();
       }
@@ -940,10 +999,10 @@ function enqueueSticker(word: Word) {
     pumpStickerQueue();
     return;
   }
-  const attemptKey = `${word.id}:${word.korean}:${word.chinese}`;
+  const attemptKey = JSON.stringify([word.id, word.korean, word.chinese, word.photoId, word.x, word.y]);
   if (stickerAttempted.has(attemptKey)) return;
   stickerAttempted.add(attemptKey);
-  stickerQueue.push({ word, force: false, doneKey: null });
+  stickerQueue.push({ word, force: false, doneKey: word.korean === "머그컵" ? MUG_STICKER_REPAIR_KEY : null });
   pumpStickerQueue();
 }
 
@@ -980,13 +1039,16 @@ function groupWordsByDate(words: Word[]): { key: string; label: string; words: W
   return groups;
 }
 
+function dueLabel(iso: string): string {
+  const d = new Date(iso);
+  if (d.getTime() <= Date.now()) return "待复习";
+  const day = d.toDateString() === new Date().toDateString() ? "今天" : fmtDate(iso);
+  const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return `${day} ${time}`;
+}
+
 function nextReviewLabel(word: Word): string {
-  if (word.due) return "待复习";
-  const diff = new Date(word.nextReviewAt).getTime() - Date.now();
-  const days = Math.ceil(diff / (24 * 60 * 60 * 1000));
-  if (days <= 0) return "今天复习";
-  if (days === 1) return "明天复习";
-  return `${days} 天后复习`;
+  return word.due ? "待复习" : dueLabel(word.nextReviewAt);
 }
 
 // ---------- shared bits ----------
@@ -1085,9 +1147,10 @@ function ShadowingBar({
   };
 
   const startRec = async () => {
-    if (openingRef.current || recording) return;
+    if (openingRef.current || recording || mediaRef.current) return;
     openingRef.current = true;
     const mySession = ++sessionRef.current;
+    let acquired: MediaStream | undefined;
     stopSpeech();
     if (audioRef.current) {
       audioRef.current.pause();
@@ -1096,6 +1159,7 @@ function ShadowingBar({
     setRecError("");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      acquired = stream;
       // Release the mic stream immediately if the user navigated away while awaiting permission.
       if (mySession !== sessionRef.current) {
         stream.getTracks().forEach((t) => t.stop());
@@ -1108,7 +1172,11 @@ function ShadowingBar({
       };
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        if (mediaRef.current?.recorder === recorder) mediaRef.current = null;
+        if (mediaRef.current?.recorder === recorder) {
+          mediaRef.current = null;
+          window.clearInterval(timerRef.current);
+          setRecording(false);
+        }
         if (mySession === sessionRef.current && chunks.length > 0) {
           const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
           setRecUrl(URL.createObjectURL(blob));
@@ -1125,7 +1193,12 @@ function ShadowingBar({
         if (elapsed >= 15) stopRec();
       }, 250);
     } catch {
-      if (mySession === sessionRef.current) setRecError("无法打开麦克风，检查权限后再试");
+      acquired?.getTracks().forEach((track) => track.stop());
+      if (mySession === sessionRef.current) {
+        mediaRef.current = null;
+        setRecording(false);
+        setRecError("无法打开麦克风，检查权限后再试");
+      }
     } finally {
       if (mySession === sessionRef.current) openingRef.current = false;
     }
@@ -1471,13 +1544,13 @@ function CaptureScanOverlay({
   const todayLabel = fmtEditorialDate(new Date().toISOString());
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-black text-white"
+      className="fixed inset-0 z-50 flex flex-col overflow-y-auto overscroll-contain bg-black text-white"
       role="dialog"
       aria-modal="true"
       aria-label="正在识别物品"
     >
       <img
-        src={previewUrl}
+        src={previewUrl || undefined}
         alt="正在识别的照片"
         className="absolute inset-0 h-full w-full object-cover opacity-85"
       />
@@ -1501,16 +1574,16 @@ function CaptureScanOverlay({
         <button
           type="button"
           onClick={onCancel}
-          aria-label="取消识别"
+          aria-label={isPending ? "后台继续识别，成功后保存到原图" : "放弃识别"}
           className="flex h-9 min-h-0 items-center rounded-full bg-black/35 px-3.5 text-xs font-medium text-white/90 backdrop-blur-md active:scale-95"
         >
-          取消
+          {isPending ? "后台继续" : "放弃"}
         </button>
       </div>
 
       {/* Center CapWords viewfinder brackets + sweeping light beam */}
-      <div className="relative z-10 flex flex-1 items-center justify-center px-8">
-        <div className={`relative aspect-square w-full max-w-[280px] overflow-hidden rounded-[28px] ${isPending ? "bracket-breathe" : ""}`}>
+      <div className="relative z-10 flex min-h-0 flex-1 items-center justify-center px-8 [container-type:size]">
+        <div className={`scan-frame relative aspect-square w-full overflow-hidden rounded-[28px] ${isPending ? "bracket-breathe" : ""}`}>
           <span aria-hidden="true" className="absolute left-0 top-0 h-9 w-9 rounded-tl-[22px] border-l-[3.5px] border-t-[3.5px] border-white/90" />
           <span aria-hidden="true" className="absolute right-0 top-0 h-9 w-9 rounded-tr-[22px] border-r-[3.5px] border-t-[3.5px] border-white/90" />
           <span aria-hidden="true" className="absolute bottom-0 left-0 h-9 w-9 rounded-bl-[22px] border-b-[3.5px] border-l-[3.5px] border-white/90" />
@@ -1543,7 +1616,7 @@ function CaptureScanOverlay({
               <Camera size={22} className="absolute text-white/95" />
             </div>
             <p className="mt-4 text-[15px] font-medium text-white drop-shadow">{stageText}</p>
-            <p className="mt-1 text-xs text-white/70">正在制作独立韩语贴纸…</p>
+            <p className="mt-1 text-xs text-white/70">识别成功后将自动保存到原图</p>
           </>
         ) : (
           <>
@@ -1628,7 +1701,7 @@ function StickerTile({
   };
 
   return (
-    <div className={`relative flex w-full flex-col items-center px-1 pt-1 text-center ${tilt}`}>
+    <div ref={observeSpeech} data-speech={word.korean} className={`relative flex w-full flex-col items-center px-1 pt-1 text-center ${tilt}`}>
       <button
         type="button"
         aria-label={`戳一下听发音 ${word.korean}，${word.chinese}`}
@@ -1643,7 +1716,7 @@ function StickerTile({
             className="sticker-glow glow-burst pointer-events-none absolute inset-1 rounded-full"
           />
         )}
-        <span key={`s-${tapTick}`} className={`relative flex h-32 w-full items-center justify-center ${boingClass}`}>
+        <span className={`relative flex h-32 w-full items-center justify-center ${boingClass}`}>
           {word.stickerUrl ? (
             <img
               src={word.stickerUrl}
@@ -1785,15 +1858,9 @@ function WordSheet({
   const boingClass = pokeTick === 0 ? "" : pokeTick % 2 === 1 ? "sticker-boing-l" : "sticker-boing-r";
 
   useEffect(() => {
-    prefetchSpeech(word.korean, "word");
-    if (word.exampleKo) prefetchSpeech(word.exampleKo);
-    // Filmstrip neighbours play on tap too; warm them all so switching
-    // words in the detail sheet speaks instantly.
-    for (const sibling of siblings) prefetchSpeech(sibling.korean, "word");
-  }, [word.korean, word.exampleKo, siblings]);
-
-  // Stop any playing word/example audio when switching cards or closing the sheet.
-  useEffect(() => () => stopSpeech(), [word.id]);
+    prefetchSpeech(word.korean, "word", true);
+    if (word.exampleKo) prefetchSpeech(word.exampleKo, "sentence", true);
+  }, [word.korean, word.exampleKo]);
 
   const pokeHero = () => {
     setPokeTick((n) => n + 1);
@@ -1975,10 +2042,13 @@ function WordSheet({
                 <button
                   key={item.id}
                   type="button"
+                  ref={observeSpeech}
+                  data-speech={item.korean}
                   aria-label={`切换到 ${item.korean}`}
                   aria-current={active ? "true" : undefined}
                   onClick={() => {
                     if (item.id !== word.id) {
+                      stopSpeech();
                       onSelectWord(item);
                       speak(item.korean, speed, `word:${item.id}:${item.korean}`, true, "word");
                     }
@@ -2003,7 +2073,7 @@ function WordSheet({
       )}
 
       {/* Main scrollable content: Stage first (CapWords video hero), lyrics & TOPIK details below */}
-      <div className="mx-auto w-full max-w-lg flex-1 overflow-y-auto px-6 pb-safe">
+      <div className="mx-auto min-h-0 w-full max-w-lg flex-1 overflow-y-auto overscroll-y-contain px-6 pb-safe">
         {!editing ? (
           <div className="pb-12">
             {/* Hero interactive sticker toy stage (matches CapWords Dish Soap video screen) */}
@@ -2022,7 +2092,6 @@ function WordSheet({
                     className={`sticker-glow pointer-events-none absolute inset-0 rounded-full ${pokeTick > 0 ? "glow-burst" : "halo-bloom"}`}
                   />
                   <span
-                    key={`hero-${pokeTick}`}
                     className={`relative flex h-56 w-56 items-center justify-center ${pokeTick > 0 ? boingClass : "sticker-pop-in"}`}
                   >
                     {word.stickerUrl ? (
@@ -2086,6 +2155,7 @@ function WordSheet({
                   {revealMode ? (
                     <>
                       <Press
+                        disabled={unpin.isPending}
                         ariaLabel="重拍一张"
                         onClick={() => onRetakeReveal?.()}
                         className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--dim)] shadow-md"
@@ -2098,6 +2168,7 @@ function WordSheet({
                             ? "收下贴纸，看下一张"
                             : "收下全部贴纸"
                         }
+                        disabled={unpin.isPending}
                         onClick={() => onKeepReveal?.()}
                         className="flex h-[72px] w-[72px] items-center justify-center rounded-full bg-[var(--surface)] text-[var(--warm)] shadow-lg"
                       >
@@ -2106,7 +2177,7 @@ function WordSheet({
                       <Press
                         ariaLabel="不要这张贴纸"
                         disabled={unpin.isPending}
-                        onClick={() => unpin.mutate(true)}
+                        onClick={() => { stopSpeech(); unpin.mutate(true); }}
                         className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--dim)] shadow-md"
                       >
                         <X size={24} strokeWidth={2.2} />
@@ -2603,7 +2674,7 @@ function PhotoView({
                 : "glass-plain bg-[var(--surface)] text-[var(--danger)]"
             }`}
           >
-            <Trash2 size={16} /> {confirmDelete ? "确认删除照片（只在这张里的词也会删）" : "删除这张照片"}
+            <Trash2 size={16} /> {confirmDelete ? "确认删图（未复习且无其他照片的拍照词也会删）" : "删除这张照片"}
           </Press>
         </>
       )}
@@ -2628,7 +2699,6 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
   const advanceReview = (nextNotice = "") => {
     stopSpeech();
     setError("");
-    setDoneCount((c) => c + 1);
     setRevealed(false);
     setShowHint(false);
     setRequeueNotice(nextNotice);
@@ -2649,27 +2719,31 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
       return { res, grade: g, word: current };
     },
     onSuccess: ({ res, grade: g, word }) => {
+      if (!word.practice) {
+        for (const key of ["home", "reviewQueue", "words"]) {
+          queryClient.invalidateQueries({ queryKey: [key] });
+        }
+      }
       if (!res.ok) {
-        setError("这个词已在别处评过分，已刷新");
-        queryClient.invalidateQueries({ queryKey: ["reviewQueue"] });
-        advanceReview();
+        advanceReview("词条已变化或已在别处评分，已跳过，不计入本轮。");
         return;
       }
+      if (!word.practice) setDoneCount((c) => c + 1);
       let nextNotice = "";
       if (g === "forgot") {
         const seen = requeuedCounts[word.id] ?? 0;
         if (seen < 2) {
           const refreshed = {
-            ...(res.nextIntervals ? { ...word, nextIntervals: res.nextIntervals } : word),
+            ...word,
+            nextReviewAt: res.nextReviewAt ?? word.nextReviewAt,
             practice: true,
           };
           setRequeuedCounts((prev) => ({ ...prev, [word.id]: seen + 1 }));
           setSession((prev) => (prev ? [...prev, refreshed] : prev));
-          nextNotice = `「${word.korean}」已排到本轮末尾巩固一次（不重复计分）`;
+          nextNotice = "已排到本轮末尾巩固一次（不重复计分）";
         }
       }
       advanceReview(nextNotice);
-      if (!word.practice) queryClient.invalidateQueries({ queryKey: ["home"] });
     },
     onError: () => setError("保存失败，再点一次"),
   });
@@ -2680,10 +2754,10 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
 
   useEffect(() => {
     if (current) {
-      prefetchSpeech(current.korean, "word");
+      prefetchSpeech(current.korean, "word", true);
       if (current.exampleKo) prefetchSpeech(current.exampleKo);
     }
-    if (nextKorean) prefetchSpeech(nextKorean, "word");
+    if (nextKorean) prefetchSpeech(nextKorean, "word", true);
   }, [current, nextKorean]);
 
   if (session && !current) {
@@ -2693,7 +2767,8 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
           <Check size={30} strokeWidth={2.5} />
         </span>
         <h2 className="text-2xl font-bold tracking-tight text-[var(--text)]">复习完成</h2>
-        <p className="mt-2 text-[var(--dim)]">这轮完成了 {doneCount} 次回忆。忘了的词已经重练过，10 分钟后还能巩固。</p>
+        <p className="mt-2 text-[var(--dim)]">本轮已评分 {doneCount} 个词，巩固练习不重复计分。</p>
+        {requeueNotice && <p role="status" className="mt-2 text-sm">{requeueNotice}</p>}
         <Press
           onClick={() => {
             setSession(null);
@@ -2722,7 +2797,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
             <p className="text-lg font-medium text-[var(--text)]">现在没有待复习的词</p>
             <p className="mt-2 text-[var(--dim)]">
               {queue.data.nextDueAt
-                ? `下一批 ${fmtDate(queue.data.nextDueAt)} 到期。去拍张新照片攒词吧。`
+                ? `下一批 ${dueLabel(queue.data.nextDueAt)} 到期。`
                 : "先去拍张照片，词会自动排进复习。"}
             </p>
           </div>
@@ -2879,7 +2954,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
                   onClick={() => grade.mutate("forgot")}
                   className="glass-plain flex h-12 items-center justify-center rounded-[20px] bg-[var(--surface)] text-[15px] font-semibold text-[var(--danger)]"
                 >
-                  还是忘了，再练一次
+                  {(requeuedCounts[current.id] ?? 0) < 2 ? "还是忘了，再练一次" : "到期再练"}
                 </Press>
                 <Press
                   disabled={grade.isPending}
@@ -2927,7 +3002,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
             )}
           </div>
           <p className="mt-2 text-center text-xs text-[var(--dim)]">
-            {current.practice ? "本轮巩固练习（正式复习已排在 10 分钟后）" : "Anki FSRS-5 动态排期 · 目标记住率 90%"}
+            {current.practice ? `本轮巩固练习 · 下次复习 ${dueLabel(current.nextReviewAt)}` : "Anki FSRS-5 动态排期 · 目标记住率 90%"}
           </p>
         </>
       )}
@@ -2959,14 +3034,9 @@ function LibraryView({
     queryFn: () => api.listWords({ query: "" }),
   });
 
-  // Same sticker backfill / one-time repair as the home wall, so opening
-  // the library directly also fills in missing cutouts. Word audio warms
-  // alongside so row speakers play instantly.
   useEffect(() => {
-    for (const word of words.data?.words ?? []) {
-      enqueueSticker(word);
-      prefetchSpeech(word.korean, "word");
-    }
+    for (const word of words.data?.words ?? []) enqueueSticker(word);
+    warmLibrary(words.data?.words ?? []);
   }, [words.data]);
 
   const add = useMutation({
@@ -3108,7 +3178,7 @@ function LibraryView({
       {list.length > 0 && (
         <div className="mt-4 overflow-hidden rounded-[20px] bg-[var(--surface)] [&>*+*]:border-t [&>*+*]:border-[var(--border)]">
           {list.map((w) => (
-            <div key={w.id} className="flex items-center gap-3 py-2 pl-3 pr-2.5">
+            <div key={w.id} ref={observeSpeech} data-speech={w.korean} className="flex items-center gap-3 py-2 pl-3 pr-2.5">
               <button
                 type="button"
                 onClick={() => onWord(w)}
@@ -3147,91 +3217,123 @@ export function App() {
   const [selectedWordId, setSelectedWordId] = useState<number | null>(null);
   const [selectedPhotoContextId, setSelectedPhotoContextId] = useState<number | null>(null);
   const [speed, setSpeedState] = useState<number>(() => {
-    const saved = Number(localStorage.getItem("tts-speed"));
-    return saved === 0.7 ? 0.7 : 1;
+    try {
+      return localStorage.getItem("tts-speed") === "0.7" ? 0.7 : 1;
+    } catch {
+      return 1;
+    }
   });
   const setSpeed = (s: number) => {
     setSpeedState(s);
-    localStorage.setItem("tts-speed", String(s));
+    try {
+      localStorage.setItem("tts-speed", String(s));
+    } catch {
+      // Storage can be disabled in a WebView.
+    }
     applySpeechRate(s);
   };
   const speechStatus = useSpeechStatus();
-  const [pending, setPending] = useState<PendingUpload | null>(() => loadPendingFromStorage());
-  const [uploadError, setUploadError] = useState(() => {
-    try {
-      return sessionStorage.getItem(PENDING_STORAGE_KEY)
-        ? "上次照片还没识别完成，可以直接点重试"
-        : "";
-    } catch {
-      return "";
-    }
-  });
+  const [pending, setPending] = useState<PendingPayload | null>(loadPendingFromStorage);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [stored, setStored] = useState(true);
+  const restoredUpload = useRef(pending);
+  const [compressing, setCompressing] = useState(false);
+  const uploadLock = useRef<string | null>(pending?.uploadId ?? null);
+  const [uploadError, setUploadError] = useState(pending ? "上次照片还没识别完成，可以直接点重试" : "");
+  const [revealQueue, setRevealQueue] = useState<{
+    photoId: number;
+    ids: number[];
+    index: number;
+  } | null>(null);
   const [analyzeStep, setAnalyzeStep] = useState(0);
   const [analyzeNotice, setAnalyzeNotice] = useState("");
   const cameraRef = useRef<HTMLInputElement>(null);
   const albumRef = useRef<HTMLInputElement>(null);
 
   const home = useQuery({ queryKey: ["home"], queryFn: () => api.getHome({}) });
+  const nextDueAt = home.data?.nextDueAt;
+  useEffect(() => {
+    const refresh = () => {
+      if (document.hidden) return;
+      for (const key of ["home", "reviewQueue", "words", "photo"]) {
+        queryClient.invalidateQueries({ queryKey: [key] });
+      }
+    };
+    const delay = nextDueAt ? Date.parse(nextDueAt) - Date.now() + 250 : null;
+    const timer = delay == null ? undefined : window.setTimeout(refresh, Math.min(2_147_000_000, Math.max(1000, delay)));
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [nextDueAt, home.dataUpdatedAt, queryClient]);
   // Keep the open word sheet in sync with fresh data after edits.
   const allWords = useQuery({
     queryKey: ["words", ""],
     queryFn: () => api.listWords({ query: "" }),
-    enabled: selectedWordId != null,
+    enabled: selectedWordId != null && selectedPhotoContextId == null,
   });
-  const selectedWord =
-    selectedWordId != null
-      ? (allWords.data?.words.find((w) => w.id === selectedWordId) ?? null)
-      : null;
+  const contextId = revealQueue?.photoId ?? selectedPhotoContextId;
+  const contextPhoto = useQuery({
+    queryKey: ["photo", contextId],
+    queryFn: () => api.getPhoto({ photoId: contextId! }),
+    enabled: contextId != null,
+  });
 
-  // Revoke object URLs whenever pending photo is replaced or cleared.
   useEffect(() => {
-    const url = pending?.previewUrl;
-    return () => {
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [pending?.previewUrl]);
+    if (!pending) return;
+    let url: string;
+    try {
+      url = base64ToBlobUrl(pending.dataBase64, pending.mimeType);
+    } catch {
+      setUploadError("暂存照片不完整，请放弃后重新选取");
+      return;
+    }
+    if (restoredUpload.current === pending) {
+      setStored(savePendingToStorage(pending));
+      restoredUpload.current = null;
+    }
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [pending]);
 
   const analyze = useMutation({
-    mutationFn: (p: PendingUpload) =>
-      api.analyzePhoto({
-        dataBase64: p.dataBase64,
-        mimeType: p.mimeType,
-        width: p.width,
-        height: p.height,
-      }),
-    onSuccess: (res) => {
+    mutationFn: (p: PendingPayload) => api.analyzePhoto(p),
+    onSuccess: async (res, p) => {
+      if (uploadLock.current !== p.uploadId) {
+        if (res.ok) queryClient.invalidateQueries();
+        return;
+      }
       if (!res.ok || res.photoId == null) {
         setUploadError(res.error ?? "识别失败，请重试");
         return;
       }
+      const id = res.photoId;
+      queryClient.invalidateQueries();
+      const detail = await queryClient.fetchQuery({
+        queryKey: ["photo", id], queryFn: () => api.getPhoto({ photoId: id }),
+      }).catch(() => null);
+      if (uploadLock.current !== p.uploadId) return;
+      uploadLock.current = null;
       setUploadError("");
       savePendingToStorage(null);
       setPending(null);
-      setAnalyzeNotice(
-        res.knownWordCount > 0
-          ? `识别 ${res.wordCount} 个词：新词 ${res.newWordCount} 个，${res.knownWordCount} 个已在词库、没有重复添加，标签照样钉在这张照片上。`
-          : "",
-      );
-      queryClient.invalidateQueries();
+      setPreviewUrl("");
+      setAnalyzeNotice(res.knownWordCount > 0
+        ? `识别 ${res.wordCount} 个词，新词 ${res.newWordCount} 个，${res.knownWordCount} 个已在词库。` : "");
+      stopSpeech();
+      setSelectedWordId(null);
       setTab("photos");
-      // Open CapWords-style sticker reveal stage for newly captured objects.
-      api
-        .getPhoto({ photoId: res.photoId })
-        .then((detail) => {
-          if (detail.words.length > 0) {
-            setRevealQueue({ photoId: res.photoId!, words: detail.words, index: 0 });
-            const first = detail.words[0];
-            if (first) {
-              prefetchSpeech(first.korean, "word");
-              setPhotoId(null);
-            }
-          } else {
-            setPhotoId(res.photoId);
-          }
-        })
-        .catch(() => setPhotoId(res.photoId));
+      if (detail?.words.length) {
+        setRevealQueue({ photoId: id, ids: detail.words.map((word) => word.id), index: 0 });
+        setPhotoId(null);
+      } else {
+        setPhotoId(id);
+      }
     },
-    onError: () => setUploadError("识别失败，照片已暂存，点重试即可"),
+    onError: (_error, p) => {
+      if (uploadLock.current === p.uploadId) setUploadError("识别失败，可以直接重试");
+    },
   });
 
   // Gentle staged progress copy while waiting ~20s for vision inference.
@@ -3251,21 +3353,32 @@ export function App() {
   async function handleFile(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
+    if (!file || uploadLock.current || analyze.isPending) return;
+    uploadLock.current = "compressing";
+    stopSpeech();
+    setCompressing(true);
     setUploadError("");
     try {
       const compressed = await compressImage(file);
-      savePendingToStorage({
-        dataBase64: compressed.dataBase64,
-        mimeType: compressed.mimeType,
-        width: compressed.width,
-        height: compressed.height,
-      });
+      uploadLock.current = compressed.uploadId;
+      setStored(savePendingToStorage(compressed));
       setPending(compressed);
       analyze.mutate(compressed);
     } catch {
+      uploadLock.current = null;
       setUploadError("这张照片读不出来，换一张试试");
+    } finally {
+      setCompressing(false);
     }
+  }
+
+  function dismissScan() {
+    uploadLock.current = null;
+    analyze.reset();
+    savePendingToStorage(null);
+    setPending(null);
+    setPreviewUrl("");
+    setUploadError("");
   }
 
   const photos: PhotoMeta[] = home.data?.photos ?? [];
@@ -3292,25 +3405,36 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [home.data]);
 
-  // Pre-warm audio for the whole sticker wall + due preview so taps speak
-  // with zero latency (parallel pool + local cache; see prefetchSpeech).
   useEffect(() => {
-    for (const w of [...recentWords, ...duePreview]) prefetchSpeech(w.korean, "word");
+    for (const w of duePreview) prefetchSpeech(w.korean, "word", true);
+    warmLibrary(recentWords);
   }, [recentWords, duePreview]);
 
-  // Post-capture CapWords sticker unboxing reveal queue (one sticker at a time).
-  const [revealQueue, setRevealQueue] = useState<{
-    photoId: number;
-    words: Word[];
-    index: number;
-  } | null>(null);
-
+  const photoWords = contextPhoto.data?.words;
+  const revealId = revealQueue?.ids[revealQueue.index];
+  const revealWord = photoWords?.find((w) => w.id === revealId);
+  const advanceReveal = () => {
+    setRevealQueue((q) => {
+      if (!q || q.photoId !== revealQueue?.photoId || q.ids[q.index] !== revealId) return q;
+      return q.index + 1 < q.ids.length ? { ...q, index: q.index + 1 } : null;
+    });
+  };
   useEffect(() => {
-    for (const w of revealQueue?.words ?? []) {
-      enqueueSticker(w);
-      prefetchSpeech(w.korean, "word");
+    if (!revealQueue || !photoWords) return;
+    if (!revealWord) {
+      stopSpeech();
+      advanceReveal();
+      return;
     }
-  }, [revealQueue]);
+    const next = photoWords.find((w) => w.id === revealQueue.ids[revealQueue.index + 1]);
+    if (next) {
+      enqueueSticker(next);
+      prefetchSpeech(next.korean, "word", true);
+    }
+    enqueueSticker(revealWord);
+    prefetchSpeech(revealWord.korean, "word", true);
+    for (const w of photoWords) enqueueSticker(w);
+  }, [revealQueue, photoWords, revealWord]);
 
   // Selected word may come from photo detail before library query loads;
   // fall back to a snapshot passed through onWord.
@@ -3322,19 +3446,11 @@ export function App() {
     setSelectedPhotoContextId(fromPhotoId);
     setWordSiblings(siblings);
   };
-  const sheetWord = selectedWord ?? wordSnapshot;
-  const activeSiblings = wordSiblings.length > 0 ? wordSiblings : (allWords.data?.words ?? recentWords);
-  const revealSnapshot = revealQueue ? (revealQueue.words[revealQueue.index] ?? null) : null;
-  const revealWord = revealSnapshot
-    ? (recentWords.find((w) => w.id === revealSnapshot.id) ?? revealSnapshot)
-    : null;
-  const advanceReveal = (wordId: number) => {
-    setRevealQueue((q) => {
-      if (!q || q.words[q.index]?.id !== wordId) return q;
-      if (q.index + 1 >= q.words.length) return null;
-      return { ...q, index: q.index + 1 };
-    });
-  };
+  const sourceWords = selectedPhotoContextId == null ? allWords.data?.words : photoWords;
+  const sheetWord = sourceWords?.find((w) => w.id === selectedWordId) ?? wordSnapshot;
+  const activeSiblings = selectedPhotoContextId != null
+    ? (photoWords ?? [])
+    : wordSiblings.length > 0 ? wordSiblings : (allWords.data?.words ?? recentWords);
 
   useEffect(() => {
     if (selectedWordId == null) {
@@ -3343,6 +3459,19 @@ export function App() {
       setWordSiblings([]);
     }
   }, [selectedWordId]);
+
+  const sheetOpen = !!revealQueue || selectedWordId != null || (tab === "photos" && !photoId && !!pending);
+  useEffect(() => {
+    if (!sheetOpen) return;
+    const root = document.documentElement;
+    const rootOverflow = root.style.overflowY;
+    const bodyOverflow = document.body.style.overflowY;
+    root.style.overflowY = document.body.style.overflowY = "hidden";
+    return () => {
+      root.style.overflowY = rootOverflow;
+      document.body.style.overflowY = bodyOverflow;
+    };
+  }, [sheetOpen]);
 
   const navLabel = (icon: ReactNode, text: string, badge?: number) => (
     <span className="relative flex flex-col items-center gap-0.5">
@@ -3374,16 +3503,17 @@ export function App() {
               photoId={photoId}
               speed={speed}
               onBack={() => {
+                stopSpeech();
                 setPhotoId(null);
                 setAnalyzeNotice("");
               }}
-              onWord={(w, fromPhotoId) => openWord(w, fromPhotoId)}
+              onWord={(w, fromPhotoId) => { stopSpeech(); openWord(w, fromPhotoId); }}
             />
           </>
         ) : tab === "review" ? (
           <ReviewView speed={speed} setSpeed={setSpeed} />
         ) : tab === "library" ? (
-          <LibraryView speed={speed} onWord={(w) => openWord(w, null)} />
+          <LibraryView speed={speed} onWord={(w) => { stopSpeech(); openWord(w, null); }} />
         ) : (
           <div>
             {/* Ultra-clean top bar: editorial switch + album button */}
@@ -3400,6 +3530,7 @@ export function App() {
               />
               <div className="flex shrink-0 items-center gap-2">
                 <Press
+                  disabled={compressing}
                   onClick={() => albumRef.current?.click()}
                   ariaLabel="从相册选照片"
                   className="flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text)] shadow-sm"
@@ -3415,19 +3546,16 @@ export function App() {
 
             {pending ? (
               <CaptureScanOverlay
-                previewUrl={pending.previewUrl}
+                previewUrl={previewUrl}
                 isPending={analyze.isPending}
                 stageText={ANALYZE_STAGES[analyzeStep] ?? ANALYZE_STAGES[0]}
-                errorText={uploadError}
+                errorText={stored ? uploadError : `${uploadError}。照片仅在本页保留，请勿刷新`}
                 onRetry={() => {
+                  if (analyze.isPending || uploadLock.current !== pending.uploadId) return;
                   setUploadError("");
                   analyze.mutate(pending);
                 }}
-                onCancel={() => {
-                  savePendingToStorage(null);
-                  setPending(null);
-                  setUploadError("");
-                }}
+                onCancel={dismissScan}
               />
             ) : (
               uploadError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{uploadError}</p>
@@ -3436,7 +3564,7 @@ export function App() {
             {dueCount > 0 && !pending && (
               <button
                 type="button"
-                onClick={() => setTab("review")}
+                onClick={() => { stopSpeech(); setTab("review"); }}
                 className="mt-4 flex w-full items-center gap-3 rounded-full bg-[var(--surface)] py-2 pl-2.5 pr-4 text-left shadow-sm transition-transform active:scale-[0.98]"
               >
                 {duePreview.length > 0 && (
@@ -3498,7 +3626,7 @@ export function App() {
                       ))}
                       {totalWords > recentWords.length && (
                         <Press
-                          onClick={() => setTab("library")}
+                          onClick={() => { stopSpeech(); setTab("library"); }}
                           className="glass-plain flex h-11 w-full items-center justify-center rounded-full bg-[var(--surface)] text-sm font-medium text-[var(--text)]"
                         >
                           查看全部 {totalWords} 个词 →
@@ -3516,6 +3644,7 @@ export function App() {
                         type="button"
                         onClick={() => {
                           setAnalyzeNotice("");
+                          stopSpeech();
                           setPhotoId(p.id);
                         }}
                         aria-label={`${fmtDate(p.createdAt)}的照片，${p.wordCount} 个词`}
@@ -3544,7 +3673,8 @@ export function App() {
               >
                 <button
                   type="button"
-                  aria-label="拍照识物"
+                  disabled={compressing}
+                  aria-label={compressing ? "正在处理照片" : "拍照识物"}
                   onClick={() => cameraRef.current?.click()}
                   className="pointer-events-auto relative flex h-[70px] w-[70px] items-center justify-center rounded-full bg-[var(--surface)] shadow-[0_10px_28px_rgba(20,24,38,0.18)] transition-transform active:scale-90"
                 >
@@ -3564,6 +3694,7 @@ export function App() {
           className="mx-auto w-full max-w-[26rem]"
           value={tab}
           onChange={(key) => {
+            stopSpeech();
             setTab(key);
             if (key === "photos") {
               setPhotoId(null);
@@ -3610,17 +3741,19 @@ export function App() {
         <WordSheet
           key={`reveal-${revealWord.id}`}
           word={revealWord}
-          siblings={revealQueue.words}
+          siblings={[]}
           photoContextId={revealQueue.photoId}
           revealMode
-          revealPosition={{ current: revealQueue.index + 1, total: revealQueue.words.length }}
-          onKeepReveal={() => advanceReveal(revealWord.id)}
-          onDiscardReveal={() => advanceReveal(revealWord.id)}
+          revealPosition={{ current: revealQueue.index + 1, total: revealQueue.ids.length }}
+          onKeepReveal={() => { stopSpeech(); advanceReveal(); }}
+          onDiscardReveal={advanceReveal}
           onRetakeReveal={() => {
+            stopSpeech();
             setRevealQueue(null);
             cameraRef.current?.click();
           }}
           onOpenOriginalPhoto={() => {
+            stopSpeech();
             const targetId = revealQueue.photoId;
             setRevealQueue(null);
             setPhotoId(targetId);
@@ -3628,7 +3761,7 @@ export function App() {
           speed={speed}
           setSpeed={setSpeed}
           onSelectWord={() => undefined}
-          onClose={() => setRevealQueue(null)}
+          onClose={() => { stopSpeech(); setRevealQueue(null); }}
         />
       ) : sheetWord && selectedWordId != null ? (
         <WordSheet
@@ -3642,7 +3775,7 @@ export function App() {
             setWordSnapshot(next);
             setSelectedWordId(next.id);
           }}
-          onClose={() => setSelectedWordId(null)}
+          onClose={() => { stopSpeech(); setSelectedWordId(null); }}
         />
       ) : null}
     </div>

@@ -57,6 +57,13 @@
       "when": 1798380455932,
       "tag": "0008_word_origin",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798384771118,
+      "tag": "0009_capture_retry",
+      "breakpoints": true
     }
   ]
 }

@@ -3,6 +3,7 @@ import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 export const photos = sqliteTable("photos", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   blobKey: text("blob_key").notNull(),
+  uploadId: text("upload_id").unique(),
   width: integer("width").notNull(),
   height: integer("height").notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
@@ -44,6 +45,10 @@ export const words = sqliteTable("words", {
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+});
+
+export const blobCleanup = sqliteTable("blob_cleanup", {
+  blobKey: text("blob_key").primaryKey(),
 });
 
 // Where a word's label sits on one photo. A word seen in three photos has

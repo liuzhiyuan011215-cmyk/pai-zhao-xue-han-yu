@@ -266,6 +266,11 @@
 }
 
 /* Fullscreen capture scanning animation (replaces plain spinner) */
+.scan-frame {
+  max-width: 280px;
+  max-width: min(280px, 92cqh);
+}
+
 @keyframes scan-sweep {
   0%   { transform: translateY(0%); opacity: 0.25; }
   12%  { opacity: 0.95; }

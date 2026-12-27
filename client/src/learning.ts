@@ -1,8 +1,13 @@
 const punctuation = /[,.;:?!，。；：？！…]+["'”’)\]」』]*/gu;
 const endsPhrase = /[,.;:?!，。；：？！…]["'”’)\]」』]*$/u;
 
+function isNumberSeparator(text: string, mark: string, index: number): boolean {
+  return /^[.,:，：]$/.test(mark) && /\d/.test(text[index - 1] ?? "") && /\d/.test(text[index + 1] ?? "");
+}
+
 export function sentenceTokens(text: string): string[] {
-  return text.replace(punctuation, "$& ").trim().split(/\s+/).filter(Boolean);
+  return text.replace(punctuation, (mark, i) => isNumberSeparator(text, mark, i) ? mark : mark + " ")
+    .trim().split(/\s+/).filter(Boolean);
 }
 
 export function sliceToPunctuation(tokens: string[], startIndex: number) {
@@ -18,7 +23,11 @@ export function speechChunks(text: string): string[] {
   while (rest.length > 200) {
     const prefix = rest.slice(0, 200);
     let cut = 0;
-    for (const match of prefix.matchAll(punctuation)) cut = match.index + match[0].length;
+    for (const match of rest.matchAll(punctuation)) {
+      const end = match.index + match[0].length;
+      if (end > 200) break;
+      if (!isNumberSeparator(rest, match[0], match.index)) cut = end;
+    }
     if (!cut) cut = prefix.lastIndexOf(" ");
     if (cut <= 0) cut = /[\uD800-\uDBFF]$/.test(prefix) ? 199 : 200;
     parts.push(rest.slice(0, cut).trim());
@@ -40,7 +49,8 @@ export function targetTokens(tokens: string[], target: string): Set<number> {
     let phrase = "";
     for (let j = i; j < words.length; j++) {
       phrase += words[j];
-      if (phrase.startsWith(head) && particle.test(phrase.slice(head.length))) {
+      const suffix = phrase.slice(head.length);
+      if (phrase.startsWith(head) && (particle.test(suffix) || /^(이에요|예요|입니다)$/.test(suffix))) {
         for (let k = i; k <= j; k++) matches.add(k);
         break;
       }
