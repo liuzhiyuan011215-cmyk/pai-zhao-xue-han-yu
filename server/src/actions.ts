@@ -1,6 +1,6 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, asc, desc, eq, inArray, lte, sql } from "drizzle-orm";
-import { speechContracts } from "@space/privileged";
+import { privilegedContracts } from "@space/privileged";
 import { scheduleAllGrades, scheduleWord } from "./fsrs";
 import * as schema from "./schema";
 
@@ -648,6 +648,68 @@ export const Actions = {
     },
   }),
 
+  ensureSticker: defineAction({
+    description:
+      "Generates (once, then cached in words.sticker_blob_key) the background-removed die-cut sticker PNG for a word from its anchored photo, using Muse's built-in image-edit model; the client supplies the photo bytes because blobs are write-only from actions.",
+    request: z.object({
+      wordId: z.number().int().positive(),
+      photoId: z.number().int().positive(),
+      dataBase64: z.string().min(100).max(12_000_000),
+      mimeType: z.string(),
+      force: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      stickerUrl: z.string().nullable(),
+      error: z.string().nullable(),
+    }),
+    privileged: [privilegedContracts.cutOutSticker],
+    async handler(ctx, args) {
+      const fail = (error: string) => ({ ok: false, stickerUrl: null, error });
+      if (args.mimeType !== "image/jpeg" && args.mimeType !== "image/png") {
+        return fail("图片格式不支持");
+      }
+      const db = ctx.db<typeof schema>();
+      const [word] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
+      if (!word) return fail("这个词不存在了");
+      if (word.stickerBlobKey && !args.force) {
+        return { ok: true, stickerUrl: await ctx.blobs.getUrl(word.stickerBlobKey), error: null };
+      }
+      const [anchor] = await db
+        .select()
+        .from(schema.wordAnchors)
+        .where(and(eq(schema.wordAnchors.photoId, args.photoId), eq(schema.wordAnchors.wordId, args.wordId)));
+      if (!anchor) return fail("这个词不在这张照片上");
+      let dataBase64: string;
+      try {
+        ({ dataBase64 } = await ctx.executePrivileged(privilegedContracts.cutOutSticker, {
+          photoBase64: args.dataBase64,
+          mimeType: args.mimeType,
+          korean: word.korean,
+          chinese: word.chinese,
+          x: anchor.x,
+          y: anchor.y,
+        }));
+      } catch {
+        return fail("贴纸抠图失败，稍后再试");
+      }
+      const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
+      if (bytes.length === 0) return fail("贴纸抠图失败，稍后再试");
+      const blobKey = `stickers/word-${word.id}-${Date.now()}.png`;
+      await ctx.blobs.put(blobKey, bytes, { contentType: "image/png" });
+      const oldKey = word.stickerBlobKey;
+      await db
+        .update(schema.words)
+        .set({ stickerBlobKey: blobKey })
+        .where(eq(schema.words.id, word.id));
+      if (oldKey && oldKey !== blobKey) {
+        await ctx.blobs.delete(oldKey).catch(() => undefined);
+      }
+      ctx.invalidateQueries();
+      return { ok: true, stickerUrl: await ctx.blobs.getUrl(blobKey), error: null };
+    },
+  }),
+
   listWords: defineAction({
     description: "Lists all saved Korean words, optionally filtered by a search query, soonest review first.",
     request: z.object({ query: z.string().max(100).default("") }),
@@ -965,7 +1027,7 @@ export const Actions = {
       dataBase64: z.string().nullable(),
       error: z.string().nullable(),
     }),
-    privileged: [speechContracts.synthesizeKoreanSpeech],
+    privileged: [privilegedContracts.synthesizeKoreanSpeech],
     async handler(ctx, args) {
       const text = args.text.trim();
       // Cache key from content hash: same text always maps to same blob.
@@ -992,7 +1054,7 @@ export const Actions = {
       let dataBase64: string;
       try {
         ({ dataBase64 } = await ctx.executePrivileged(
-          speechContracts.synthesizeKoreanSpeech,
+          privilegedContracts.synthesizeKoreanSpeech,
           { text },
         ));
       } catch {

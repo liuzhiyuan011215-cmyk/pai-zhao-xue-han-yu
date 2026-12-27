@@ -1,6 +1,5 @@
 import {
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -311,8 +310,13 @@ function Press({
 }
 
 /**
- * iOS segmented control: the selection is a glass lens that slides and
- * settles with a spring. Used for the floating tab bar, filters, and speed toggle.
+ * iOS segmented control: the selection is a frosted-glass lens that slides
+ * under the selected segment. Segments are equal-width (flex-1), so the lens
+ * position is derived straight from the selected index and animated with a
+ * CSS transition — it always follows `value`, with no measurement or
+ * animation-frame loop that a re-render could cancel mid-slide (the old
+ * spring-measured lens stayed parked on the first tab). Used for the
+ * floating tab bar, filters, and speed toggle.
  */
 function Segmented<T extends string>({
   options,
@@ -330,79 +334,31 @@ function Segmented<T extends string>({
   className?: string;
 }) {
   const segRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const lensRef = useRef<HTMLSpanElement>(null);
-  const lx = useRef<Spring>({ x: 0, v: 0 });
-  const lw = useRef<Spring>({ x: 0, v: 0 });
-  const placed = useRef(false);
-  const raf = useRef(0);
-  const last = useRef(0);
-  const target = useRef({ left: 0, width: 0 });
-
-  const paint = () => {
-    const lens = lensRef.current;
-    if (lens) {
-      lens.style.transform = `translateX(${lx.current.x}px)`;
-      lens.style.width = `${lw.current.x}px`;
-    }
-  };
-
-  const measure = () => {
-    const idx = options.findIndex((o) => o.value === value);
-    const seg = segRefs.current[idx];
-    if (!seg) return;
-    target.current = { left: seg.offsetLeft, width: seg.offsetWidth };
-    if (!placed.current || prefersReducedMotion()) {
-      lx.current = { x: target.current.left, v: 0 };
-      lw.current = { x: target.current.width, v: 0 };
-      placed.current = true;
-      paint();
-      return;
-    }
-    cancelAnimationFrame(raf.current);
-    last.current = performance.now();
-    const tick = (now: number) => {
-      const dt = Math.min(0.032, (now - last.current) / 1000);
-      last.current = now;
-      stepSpring(lx.current, target.current.left, 16, 0.72, dt);
-      stepSpring(lw.current, target.current.width, 16, 0.72, dt);
-      paint();
-      if (!springSettled(lx.current, target.current.left) || !springSettled(lw.current, target.current.width)) {
-        raf.current = requestAnimationFrame(tick);
-      }
-    };
-    raf.current = requestAnimationFrame(tick);
-  };
-
-  useLayoutEffect(measure, [value, options]);
-  useEffect(() => {
-    const onResize = () => {
-      placed.current = false;
-      measure();
-    };
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("resize", onResize);
-      cancelAnimationFrame(raf.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value, options]);
+  const selectedIndex = Math.max(
+    0,
+    options.findIndex((o) => o.value === value),
+  );
+  const count = Math.max(1, options.length);
 
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
       className={`relative flex rounded-full p-1 ${
-        variant === "nav" ? "glass-chrome h-12" : "h-8 bg-[var(--fill)]"
+        variant === "nav" ? "glass-chrome h-12" : "h-8 shrink-0 bg-[var(--fill)]"
       } ${className}`}
     >
       <span
-        ref={lensRef}
         aria-hidden="true"
-        className={`absolute bottom-1 left-0 top-1 rounded-full ${
+        className={`absolute bottom-1 left-1 top-1 rounded-full transition-transform duration-500 ease-[cubic-bezier(0.34,1.25,0.5,1)] motion-reduce:transition-none ${
           variant === "nav"
             ? "bg-[var(--fill)] shadow-[inset_0_1px_0_var(--glass-rim),inset_0_-1px_0_var(--glass-edge)]"
             : "bg-[var(--lens)] shadow-[0_2px_8px_rgba(0,0,0,0.14),inset_0_1px_0_var(--glass-rim)]"
         }`}
+        style={{
+          width: `calc((100% - 0.5rem) / ${count})`,
+          transform: `translateX(${selectedIndex * 100}%)`,
+        }}
       />
       {options.map((opt, i) => {
         const selected = opt.value === value;
@@ -426,8 +382,8 @@ function Segmented<T extends string>({
                 segRefs.current[(i + dir + options.length) % options.length]?.focus();
               }
             }}
-            className={`relative z-10 flex min-h-0 flex-1 touch-manipulation items-center justify-center rounded-full ${
-              variant === "nav" ? "text-[10px] font-medium leading-none" : "px-3 text-sm font-medium"
+            className={`relative z-10 flex min-h-0 flex-1 touch-manipulation items-center justify-center whitespace-nowrap rounded-full ${
+              variant === "nav" ? "text-[10px] font-medium leading-none" : "px-2.5 text-sm font-medium"
             } ${selected ? "text-[var(--accent)]" : "text-[var(--dim)]"}`}
           >
             {opt.label}
@@ -787,6 +743,107 @@ async function renderMarkedPhoto(
   } finally {
     bitmap.close();
   }
+}
+
+/**
+ * Sticker cutout backfill (invisible plumbing, no UI of its own): words
+ * without a transparent sticker are cut out automatically, 3 at a time,
+ * each attempted once per session. Actions cannot read blob bytes back, so
+ * the client fetches its own photo and hands the bytes to ensureSticker;
+ * the server caches the PNG on the word row, so this runs once per word
+ * ever — backfilling the existing library on first open, then only new
+ * photographed / pinned words. Cards swap from the crop badge to the
+ * die-cut sticker as each cutout lands and queries refresh.
+ */
+const photoBytesCache = new Map<string, Promise<{ dataBase64: string; mimeType: string }>>();
+function fetchPhotoBytes(photoUrl: string): Promise<{ dataBase64: string; mimeType: string }> {
+  let cached = photoBytesCache.get(photoUrl);
+  if (!cached) {
+    cached = (async () => {
+      const res = await fetch(photoUrl);
+      if (!res.ok) throw new Error("读取照片失败");
+      const blob = await res.blob();
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      return {
+        dataBase64: bytesToBase64(buf),
+        mimeType: blob.type === "image/png" ? "image/png" : "image/jpeg",
+      };
+    })();
+    photoBytesCache.set(photoUrl, cached);
+    cached.catch(() => photoBytesCache.delete(photoUrl));
+  }
+  return cached;
+}
+
+const stickerAttempted = new Set<string>();
+const stickerQueue: { word: Word; force: boolean; doneKey: string | null }[] = [];
+let stickerRunning = 0;
+let onStickerDone: (() => void) | null = null;
+
+function pumpStickerQueue() {
+  while (stickerRunning < 3 && stickerQueue.length > 0) {
+    const item = stickerQueue.shift();
+    if (!item) break;
+    const { word, force, doneKey } = item;
+    stickerRunning++;
+    void (async () => {
+      try {
+        if (!word.photoUrl || word.photoId == null) return;
+        const photo = await fetchPhotoBytes(word.photoUrl);
+        const res = await api.ensureSticker({
+          wordId: word.id,
+          photoId: word.photoId,
+          dataBase64: photo.dataBase64,
+          mimeType: photo.mimeType,
+          force,
+        });
+        if (res.ok) {
+          if (doneKey) {
+            try {
+              localStorage.setItem(doneKey, "1");
+            } catch {
+              // Storage unavailable: the repair may repeat next session, harmless.
+            }
+          }
+          onStickerDone?.();
+        }
+      } catch {
+        // Silent: the crop badge stays, next session retries.
+      } finally {
+        stickerRunning--;
+        pumpStickerQueue();
+      }
+    })();
+  }
+}
+
+// One-time repair (2026-12-27): the 머그컵 sticker generated before the
+// enclosed-pocket keying fix kept a magenta blob inside the mug handle.
+// Regenerate just that sticker once per device; the flag is set only after
+// a successful regeneration, so a failure retries next session.
+const MUG_STICKER_REPAIR_KEY = "pzxhy-sticker-repair-mug-v2";
+
+function enqueueSticker(word: Word) {
+  if (!word.photoUrl || word.photoId == null) return;
+  if (word.stickerUrl) {
+    if (word.korean !== "머그컵") return;
+    try {
+      if (localStorage.getItem(MUG_STICKER_REPAIR_KEY)) return;
+    } catch {
+      return;
+    }
+    const attemptKey = `${word.id}:repair`;
+    if (stickerAttempted.has(attemptKey)) return;
+    stickerAttempted.add(attemptKey);
+    stickerQueue.push({ word, force: true, doneKey: MUG_STICKER_REPAIR_KEY });
+    pumpStickerQueue();
+    return;
+  }
+  const attemptKey = `${word.id}`;
+  if (stickerAttempted.has(attemptKey)) return;
+  stickerAttempted.add(attemptKey);
+  stickerQueue.push({ word, force: false, doneKey: null });
+  pumpStickerQueue();
 }
 
 function fmtDate(iso: string): string {
@@ -1173,7 +1230,7 @@ function CollocationsBlock({
 
 function StageDots({ stage }: { stage: number }) {
   return (
-    <span className="inline-flex gap-1" aria-label={`掌握程度 ${Math.min(stage, 5)}/5`}>
+    <span className="inline-flex shrink-0 gap-1" aria-label={`掌握程度 ${Math.min(stage, 5)}/5`}>
       {[0, 1, 2, 3, 4].map((i) => (
         <span
           key={i}
@@ -1961,6 +2018,10 @@ function PhotoView({
     queryKey: ["photo", photoId],
     queryFn: () => api.getPhoto({ photoId }),
   });
+  // Newly photographed / pinned words start cutting their sticker right away.
+  useEffect(() => {
+    for (const word of detail.data?.words ?? []) enqueueSticker(word);
+  }, [detail.data]);
   const remove = useMutation({
     mutationFn: () => api.deletePhoto({ photoId }),
     onSuccess: () => {
@@ -2423,6 +2484,12 @@ function LibraryView({
     queryFn: () => api.listWords({ query: "" }),
   });
 
+  // Same sticker backfill / one-time repair as the home wall, so opening
+  // the library directly also fills in missing cutouts.
+  useEffect(() => {
+    for (const word of words.data?.words ?? []) enqueueSticker(word);
+  }, [words.data]);
+
   const add = useMutation({
     mutationFn: () => api.addWord({ korean: newKorean.trim(), chinese: newChinese.trim() }),
     onSuccess: (res) => {
@@ -2577,8 +2644,8 @@ function LibraryView({
                   </span>
                   <span className="mt-0.5 flex items-center gap-2 text-sm text-[var(--dim)]">
                     <StageDots stage={w.stage} />
-                    <span className={w.due ? "font-semibold text-[var(--accent)]" : ""}>{nextReviewLabel(w)}</span>
-                    {w.etymology && <span className="truncate">· {w.etymology}</span>}
+                    <span className={`shrink-0 whitespace-nowrap ${w.due ? "font-semibold text-[var(--accent)]" : ""}`}>{nextReviewLabel(w)}</span>
+                    {w.etymology && <span className="min-w-0 truncate">· {w.etymology}</span>}
                   </span>
                 </span>
               </button>
@@ -2714,6 +2781,23 @@ export function App() {
   const dueCount = home.data?.dueCount ?? 0;
   const dateGroups = useMemo(() => groupWordsByDate(recentWords), [recentWords]);
 
+  // Auto-cut stickers for every word on the home wall that lacks one
+  // (backfills the existing library on first open, then only new words).
+  useEffect(() => {
+    onStickerDone = () => {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+      queryClient.invalidateQueries({ queryKey: ["words"] });
+      queryClient.invalidateQueries({ queryKey: ["photo"] });
+    };
+    return () => {
+      onStickerDone = null;
+    };
+  }, [queryClient]);
+  useEffect(() => {
+    for (const word of [...recentWords, ...duePreview]) enqueueSticker(word);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [home.data]);
+
   // Selected word may come from photo detail before library query loads;
   // fall back to a snapshot passed through onWord.
   const [wordSnapshot, setWordSnapshot] = useState<Word | null>(null);
@@ -2789,11 +2873,11 @@ export function App() {
                   { value: "album", label: `原图 ${photos.length}` },
                 ]}
               />
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <Press
                   onClick={() => albumRef.current?.click()}
                   ariaLabel="从相册选照片"
-                  className="flex h-9 items-center gap-1.5 rounded-full bg-[var(--surface)] px-3.5 text-xs font-medium text-[var(--text)] shadow-sm"
+                  className="flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text)] shadow-sm"
                 >
                   <ImagePlus size={15} className="text-[var(--warm)]" /> 相册
                 </Press>
