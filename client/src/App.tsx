@@ -1640,9 +1640,9 @@ function WordSheet({
               </FormRow>
               <FormRow label="常用搭配">
                 <textarea
+                  {...FIELDS.updateWord.collocations}
                   aria-label="常用搭配（每行 韩语|中文）"
                   rows={2}
-                  maxLength={300}
                   placeholder="每行一条：韩语搭配|中文"
                   className={`${formInputCls} resize-none py-1 text-sm leading-snug`}
                   value={form.collocations}
