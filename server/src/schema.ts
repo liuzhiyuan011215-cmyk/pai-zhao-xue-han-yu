@@ -1,0 +1,47 @@
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const photos = sqliteTable("photos", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  blobKey: text("blob_key").notNull(),
+  width: integer("width").notNull(),
+  height: integer("height").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// One row per Korean word, globally unique by koreanKey (the Korean form
+// with whitespace removed, lowercased). Photographing the same object again
+// never creates a second row — it only adds another anchor below, so the
+// library, review queue and counts never repeat a word.
+export const words = sqliteTable("words", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  korean: text("korean").notNull(),
+  koreanKey: text("korean_key").notNull().unique(),
+  chinese: text("chinese").notNull(),
+  romanization: text("romanization").notNull(),
+  exampleKo: text("example_ko").notNull(),
+  exampleZh: text("example_zh").notNull(),
+  // SRS stage: index into INTERVAL_DAYS; stage 5 = mastered (30d+)
+  stage: integer("stage").notNull().default(0),
+  nextReviewAt: integer("next_review_at", { mode: "timestamp_ms" }).notNull(),
+  lastReviewedAt: integer("last_reviewed_at", { mode: "timestamp_ms" }),
+  reviewCount: integer("review_count").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Where a word's label sits on one photo. A word seen in three photos has
+// three anchors but still one word row and one review schedule. Manually
+// added words have no anchors.
+export const wordAnchors = sqliteTable("word_anchors", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  wordId: integer("word_id").notNull(),
+  photoId: integer("photo_id").notNull(),
+  x: real("x").notNull(),
+  y: real("y").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

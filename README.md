@@ -1,0 +1,33 @@
+# 拍照学韩语 (pai-zhao-xue-han-yu)
+
+Muse web artifact（TypeScript Space）的源码快照，导出于 2026-12-27，供外部模型审阅/改进后回灌。
+
+拍照上传生活照片，AI 识别实物并钉上韩语标签（韩语词 + 中文意思 + 罗马音 + 例句），
+支持服务端 TTS 发音播放、点词跟读、间隔复习（1/3/7/14/30 天）。
+同一个韩语词全局只存一条：重复拍到同一物件只新增照片锚点，不重复建词、不重复排复习。
+
+## 结构
+
+- `client/src/App.tsx` — 全部前端 UI（照片 / 复习 / 词库三页，液态玻璃风格）
+- `client/src/components/liquid-glass/` — 液态玻璃组件（WebGL2 真折射）
+- `client/src/theme.css` — 设计 token（黑白 + iOS 蓝，深浅色）
+- `server/src/actions.ts` — 全部服务端 action（识别、词库、复习、TTS 缓存）
+- `server/src/schema.ts` — Drizzle schema：`photos` / `words`（korean_key 唯一）/ `word_anchors`
+- `server/src/privileged.ts` — 特权能力声明（韩语 TTS 合成）
+- `drizzle/` — SQL 迁移（0003 为重复词合并迁移）
+- `DATA-PLAN.md` — 数据与设计决策记录（识别、TTS、去重算法的来龙去脉）
+- `space.json` / `package.json` — Muse artifact 元数据与依赖
+
+## 运行环境说明
+
+这是 Muse 平台的 artifact，不是独立可部署的 Web 应用：
+
+- 客户端通过 `@hatch/space-sdk/client` 调用服务端 action；
+- 服务端依赖平台注入的 `ctx.db`（SQLite/Drizzle）、`ctx.blobs`、`ctx.inference`（视觉识别）、
+  以及特权 TTS 通道。在平台外无法直接 `bun run` 起来，改代码时请保持这些接口不变。
+- 改完后把改动发回 Muse，由 Muse 写回 artifact 并重新构建/审计上线。
+
+## 不包含的内容
+
+用户数据不在仓库里：照片、词库数据库（app.db / blobs）、审计截图、构建产物、
+node_modules、图标二进制均未导出。仓库里只有程序源码。

@@ -1,0 +1,124 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+:root {
+  color-scheme: light dark;
+  /* Apple palette: pure white alternating with iOS system light grey. */
+  --bg: #efeff4;
+  --surface: #ffffff;
+  --text: #1d1d1f;
+  --dim: #6e6e73;
+  --border: rgba(60, 60, 67, 0.14);
+  --accent: #3291ff;
+  --on-accent: #ffffff;
+  --danger: #ff3b30;
+  /* iOS tertiary system fill: segmented tracks, search field, grey buttons. */
+  --fill: rgba(120, 120, 128, 0.12);
+  --fill-strong: rgba(120, 120, 128, 0.2);
+  /* Glass material: translucent surface, backdrop blur, specular rim. */
+  --glass-bg: rgba(255, 255, 255, 0.62);
+  --glass-rim: rgba(255, 255, 255, 0.75);
+  --glass-edge: rgba(0, 0, 0, 0.06);
+  --lens: #ffffff;
+  --radius: 20px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b0b0d;
+    --surface: #1c1c1e;
+    --text: #f5f5f7;
+    --dim: #98989f;
+    --border: rgba(84, 84, 88, 0.45);
+    --accent: #3291ff;
+    --on-accent: #ffffff;
+    --danger: #ff453a;
+    --fill: rgba(120, 120, 128, 0.24);
+    --fill-strong: rgba(120, 120, 128, 0.34);
+    --glass-bg: rgba(28, 28, 30, 0.58);
+    --glass-rim: rgba(255, 255, 255, 0.22);
+    --glass-edge: rgba(255, 255, 255, 0.08);
+    --lens: #48484a;
+  }
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, system-ui, "PingFang SC",
+      "Microsoft YaHei", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Liquid-glass material for floating chrome (tab bar): translucent,
+   backdrop blur + saturation, a specular top rim and a hairline edge so
+   the surface reads as a lens over the content scrolling beneath it. */
+.glass-chrome {
+  background: var(--glass-bg);
+  backdrop-filter: blur(22px) saturate(1.9);
+  -webkit-backdrop-filter: blur(22px) saturate(1.9);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim),
+    inset 0 -1px 0 var(--glass-edge),
+    0 0 0 0.5px var(--glass-edge),
+    0 12px 32px rgba(0, 0, 0, 0.14);
+}
+
+/* Tinted glass button face (primary actions): the colour is the glass,
+   light catches the top rim, the bottom edge darkens like a lens. */
+.glass-tinted {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.12),
+    0 6px 18px rgba(50, 145, 255, 0.28);
+}
+
+/* Plain white / grey control face with the same rim light, no glow. */
+.glass-plain {
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim),
+    inset 0 -1px 0 var(--glass-edge),
+    0 0 0 0.5px var(--glass-edge),
+    0 4px 14px rgba(0, 0, 0, 0.06);
+}
+
+@keyframes pulse-dot {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.5); opacity: 0.6; }
+}
+.pulse-dot {
+  animation: pulse-dot 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot { animation: none; }
+}

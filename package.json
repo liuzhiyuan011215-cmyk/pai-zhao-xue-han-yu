@@ -1,0 +1,32 @@
+{
+  "dependencies": {
+    "@hatch/space-sdk": "file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz",
+    "@tanstack/react-query": "5.100.10",
+    "@ui-sdk/core": "file:/home/hatch/workspace/space-deps/pai-zhao-xue-han-yu/5118e4f61a9d73f719283b70e866fd36a8d8e3c53c974120a0fe1de60865a286b76aff86ad1d224a6b1abf5df7514e287a572e2883b564f2788fb8083ccaf556.tgz",
+    "@ui-sdk/react": "file:/home/hatch/workspace/space-deps/pai-zhao-xue-han-yu/1b3f39b4070f247c27bfdd1630802d103ddf0da9aa543dc5dc5177b8ab00fd3b0bf8a6da7874a05f5806748a4d727ce49833bc61993d69904a802160a5a09c1c.tgz",
+    "drizzle-orm": "0.45.2",
+    "lucide-react": "file:/home/hatch/workspace/space-deps/pai-zhao-xue-han-yu/dbcbef5279ca43f741c22090b70270ed06ae62713bc9dd82ca9e2d4d3269be0957e043296df95c74182b813a17da3ef507762fba02bf347dc119493e13fa7f17.tgz",
+    "react": "19.2.5",
+    "react-dom": "19.2.5",
+    "recharts": "2.15.3",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "tailwindcss": "4.1.13",
+    "tailwindcss-safe-area": "1.3.0",
+    "typescript": "5.6.3"
+  },
+  "name": "hatch-ts-space-pai-zhao-xue-han-yu",
+  "packageManager": "bun@1.3.10",
+  "private": true,
+  "scripts": {
+    "build": "bun run build:server && bun run build:client",
+    "build:client": "bun ./client/build.mjs",
+    "build:server": "cd server && bun build ./src/actions.ts --target=bun --outfile=./dist/actions.js",
+    "typecheck": "bun x tsc --noEmit -p client/tsconfig.json && bun x tsc --noEmit -p server/tsconfig.json"
+  },
+  "type": "module"
+}
