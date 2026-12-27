@@ -266,6 +266,35 @@ async function findOrCreateWord(
   return { row: existing, isNew: false };
 }
 
+// Speech cache key from content hash: same text+kind always maps to the
+// same blob. Word audio lives in muse-ko-v2: v1 word clips pronounced
+// isolated loanwords in English (쇼핑백 → "shopping bag") and must never
+// be served again. Sentence clips were fine and keep their v1 cache, so
+// examples stay instant.
+// Concurrent ensureSticker calls for the same word (e.g. phone + desktop
+// opening together, both running the one-time mug repair) share one
+// cutout instead of racing blob writes/deletes against each other.
+const stickerInflight = new Map<number, Promise<{ ok: boolean; stickerUrl: string | null; error: string | null }>>();
+
+async function speechBlobKey(text: string, kind: "word" | "sentence"): Promise<string> {
+  const hashInput = kind === "word" ? `word:${text}` : text;
+  let hash: string;
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(hashInput));
+    hash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    let h1 = 0x811c9dc5;
+    let h2 = 5381;
+    for (let i = 0; i < hashInput.length; i++) {
+      const c = hashInput.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2, 33) ^ c;
+    }
+    hash = `${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}-${hashInput.length}`;
+  }
+  return kind === "word" ? `tts/muse-ko-v2/${hash}.mp3` : `tts/muse-ko-v1/${hash}.mp3`;
+}
+
 export const Actions = {
   getHome: defineAction({
     description:
@@ -696,6 +725,9 @@ export const Actions = {
     }),
     privileged: [privilegedContracts.cutOutSticker],
     async handler(ctx, args) {
+      const inflight = stickerInflight.get(args.wordId);
+      if (inflight) return inflight;
+      const promise = (async () => {
       const fail = (error: string) => ({ ok: false, stickerUrl: null, error });
       if (args.mimeType !== "image/jpeg" && args.mimeType !== "image/png") {
         return fail("图片格式不支持");
@@ -704,7 +736,9 @@ export const Actions = {
       const [word] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
       if (!word) return fail("这个词不存在了");
       if (word.stickerBlobKey && !args.force) {
-        return { ok: true, stickerUrl: await ctx.blobs.getUrl(word.stickerBlobKey), error: null };
+        const existing = await ctx.blobs.getUrl(word.stickerBlobKey).catch(() => null);
+        if (existing) return { ok: true, stickerUrl: existing, error: null };
+        // Row points at a missing blob: fall through and regenerate.
       }
       const [anchor] = await db
         .select()
@@ -727,17 +761,37 @@ export const Actions = {
       const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
       if (bytes.length === 0) return fail("贴纸抠图失败，稍后再试");
       const blobKey = `stickers/word-${word.id}-${Date.now()}.png`;
-      await ctx.blobs.put(blobKey, bytes, { contentType: "image/png" });
-      const oldKey = word.stickerBlobKey;
-      await db
-        .update(schema.words)
-        .set({ stickerBlobKey: blobKey })
-        .where(eq(schema.words.id, word.id));
-      if (oldKey && oldKey !== blobKey) {
-        await ctx.blobs.delete(oldKey).catch(() => undefined);
+      // Fail soft: a read-only viewer (or a transient blob error) must not
+      // turn this background backfill into a 500; the crop badge stays and
+      // a later session retries.
+      try {
+        await ctx.blobs.put(blobKey, bytes, { contentType: "image/png" });
+        let stickerUrl: string | null = null;
+        for (let attempt = 0; attempt < 5 && !stickerUrl; attempt++) {
+          stickerUrl = await ctx.blobs.getUrl(blobKey).catch(() => null);
+          if (!stickerUrl) await new Promise((r) => setTimeout(r, 200));
+        }
+        if (!stickerUrl) return fail("贴纸抠图失败，稍后再试");
+        const oldKey = word.stickerBlobKey;
+        await db
+          .update(schema.words)
+          .set({ stickerBlobKey: blobKey })
+          .where(eq(schema.words.id, word.id));
+        if (oldKey && oldKey !== blobKey) {
+          await ctx.blobs.delete(oldKey).catch(() => undefined);
+        }
+        ctx.invalidateQueries();
+        return { ok: true, stickerUrl, error: null };
+      } catch {
+        return fail("贴纸抠图失败，稍后再试");
       }
-      ctx.invalidateQueries();
-      return { ok: true, stickerUrl: await ctx.blobs.getUrl(blobKey), error: null };
+      })();
+      stickerInflight.set(args.wordId, promise);
+      try {
+        return await promise;
+      } finally {
+        stickerInflight.delete(args.wordId);
+      }
     },
   }),
 
@@ -1072,7 +1126,12 @@ export const Actions = {
   getSpeech: defineAction({
     description:
       "Returns Korean text read aloud by Muse's own TTS voice, synthesized server-side for whoever opens the space, so playback works on phones without a Korean system voice and for read-only viewers too.",
-    request: z.object({ text: z.string().trim().min(1).max(200) }),
+    request: z.object({
+      text: z.string().trim().min(1).max(200),
+      // "word" items are read as a Korean chunk (쇼핑백이에요) so loanwords
+      // are not pronounced in English; sentences are read as-is.
+      kind: z.enum(["word", "sentence"]).default("sentence"),
+    }),
     response: z.object({
       ok: z.boolean(),
       url: z.string().nullable(),
@@ -1086,32 +1145,19 @@ export const Actions = {
     privileged: [privilegedContracts.synthesizeKoreanSpeech],
     async handler(ctx, args) {
       const text = args.text.trim();
-      // Cache key from content hash: same text always maps to same blob.
-      // The muse-ko-v1 namespace pins the voice; bump it if the voice changes.
-      let hash: string;
-      try {
-        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-        hash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-      } catch {
-        let h1 = 0x811c9dc5;
-        let h2 = 5381;
-        for (let i = 0; i < text.length; i++) {
-          const c = text.charCodeAt(i);
-          h1 = Math.imul(h1 ^ c, 0x01000193);
-          h2 = Math.imul(h2, 33) ^ c;
-        }
-        hash = `${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}-${text.length}`;
-      }
-      const blobKey = `tts/muse-ko-v1/${hash}.mp3`;
+      const kind = args.kind;
+      const blobKey = await speechBlobKey(text, kind);
       const cached = await ctx.blobs.head(blobKey).catch(() => null);
       if (cached) {
-        return { ok: true, url: await ctx.blobs.getUrl(blobKey), dataBase64: null, error: null };
+        const url = await ctx.blobs.getUrl(blobKey).catch(() => null);
+        if (url) return { ok: true, url, dataBase64: null, error: null };
+        // Fall through and re-synthesize inline rather than 500.
       }
       let dataBase64: string;
       try {
         ({ dataBase64 } = await ctx.executePrivileged(
           privilegedContracts.synthesizeKoreanSpeech,
-          { text },
+          { text, kind },
         ));
       } catch {
         return { ok: false, url: null, dataBase64: null, error: "发音合成失败，检查网络后重试" };
@@ -1128,6 +1174,56 @@ export const Actions = {
       } catch {
         return { ok: true, url: null, dataBase64, error: null };
       }
+    },
+  }),
+
+  warmSpeechCache: defineAction({
+    description:
+      "Pre-generates Korean pronunciation audio for every word in the library that lacks a cached clip, so taps play instantly instead of waiting on live synthesis.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      warmed: z.number(),
+      skipped: z.number(),
+      failed: z.number(),
+    }),
+    privileged: [privilegedContracts.synthesizeKoreanSpeech],
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select({ korean: schema.words.korean }).from(schema.words);
+      let warmed = 0;
+      let skipped = 0;
+      let failed = 0;
+      let index = 0;
+      // Small parallel pool: synthesis takes ~2-3s per word, and warming
+      // the whole library serially would leave early taps waiting.
+      const worker = async () => {
+        while (index < rows.length) {
+          const row = rows[index++];
+          if (!row) break;
+          const text = row.korean.trim();
+          if (!text) continue;
+          try {
+            const blobKey = await speechBlobKey(text, "word");
+            if (await ctx.blobs.head(blobKey).catch(() => null)) {
+              skipped += 1;
+              continue;
+            }
+            const { dataBase64 } = await ctx.executePrivileged(
+              privilegedContracts.synthesizeKoreanSpeech,
+              { text, kind: "word" as const },
+            );
+            const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
+            if (bytes.length === 0) throw new Error("empty audio");
+            await ctx.blobs.put(blobKey, bytes, { contentType: "audio/mpeg" });
+            warmed += 1;
+          } catch {
+            failed += 1;
+          }
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+      return { ok: failed === 0, warmed, skipped, failed };
     },
   }),
 

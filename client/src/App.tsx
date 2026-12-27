@@ -479,45 +479,125 @@ function useSpeechStatus(): SpeechStatus {
   );
 }
 
+// "word" = a lone vocabulary item. The TTS voice code-switches isolated
+// loanwords to English (쇼핑백 came out as "shopping bag"), so the server
+// reads word items as a Korean chunk (쇼핑백이에요) to lock the
+// pronunciation to Korean; sentences already carry Korean context and are
+// read as-is. The kind is part of every cache key below.
+type SpeechKind = "word" | "sentence";
+
 const speechUrlCache = new Map<string, string>();
 const speechInflight = new Map<string, Promise<string>>();
+const speechKey = (text: string, kind: SpeechKind) => `${kind}:${text}`;
 
-function fetchSpeechUrl(text: string): Promise<string> {
-  const cached = speechUrlCache.get(text);
+// Audio bytes persist across sessions in Cache Storage, so a word heard
+// once plays from local storage on the next open — no server round-trip,
+// no MP3 download at tap time. v2 abandons the v1 entries whose isolated
+// loanwords were pronounced in English.
+const SPEECH_CACHE_NAME = "pai-zhao-tts-v2";
+const speechCacheKey = (text: string, kind: SpeechKind) =>
+  `https://tts.local/${kind}/${encodeURIComponent(text)}`;
+
+async function readSpeechCache(text: string, kind: SpeechKind): Promise<string | null> {
+  try {
+    const cache = await caches.open(SPEECH_CACHE_NAME);
+    const hit = await cache.match(speechCacheKey(text, kind));
+    if (!hit) return null;
+    return URL.createObjectURL(await hit.blob());
+  } catch {
+    return null;
+  }
+}
+
+async function writeSpeechCache(text: string, kind: SpeechKind, blob: Blob) {
+  try {
+    const cache = await caches.open(SPEECH_CACHE_NAME);
+    await cache.put(
+      speechCacheKey(text, kind),
+      new Response(blob, { headers: { "Content-Type": "audio/mpeg" } }),
+    );
+  } catch {
+    // Cache Storage unavailable (private mode etc.); memory cache still works.
+  }
+}
+
+function fetchSpeechUrl(text: string, kind: SpeechKind): Promise<string> {
+  const key = speechKey(text, kind);
+  const cached = speechUrlCache.get(key);
   if (cached) return Promise.resolve(cached);
-  const inflight = speechInflight.get(text);
+  const inflight = speechInflight.get(key);
   if (inflight) return inflight;
-  const promise = api
-    .getSpeech({ text })
-    .then((res) => {
-      if (!res.ok) throw new Error(res.error ?? "发音合成失败");
-      let url = res.url;
-      if (!url && res.dataBase64) {
-        const bytes = Uint8Array.from(atob(res.dataBase64), (c) => c.charCodeAt(0));
-        url = URL.createObjectURL(new Blob([bytes], { type: "audio/mpeg" }));
+  const promise = (async () => {
+    const local = await readSpeechCache(text, kind);
+    if (local) return local;
+    const res = await api.getSpeech({ text, kind });
+    if (!res.ok) throw new Error(res.error ?? "发音合成失败");
+    let blob: Blob | null = null;
+    if (res.dataBase64) {
+      const bytes = Uint8Array.from(atob(res.dataBase64), (c) => c.charCodeAt(0));
+      blob = new Blob([bytes], { type: "audio/mpeg" });
+    } else if (res.url) {
+      // Download the bytes now (prefetch time), not at tap time: playing a
+      // remote URL made taps wait on the MP3 download.
+      try {
+        const downloaded = await fetch(res.url);
+        if (downloaded.ok) blob = await downloaded.blob();
+      } catch {
+        blob = null;
       }
-      if (!url) throw new Error(res.error ?? "发音合成失败");
-      speechUrlCache.set(text, url);
+      if (!blob) return res.url;
+    }
+    if (!blob) throw new Error(res.error ?? "发音合成失败");
+    void writeSpeechCache(text, kind, blob);
+    return URL.createObjectURL(blob);
+  })()
+    .then((url) => {
+      speechUrlCache.set(key, url);
       return url;
     })
-    .finally(() => speechInflight.delete(text));
-  speechInflight.set(text, promise);
+    .finally(() => speechInflight.delete(key));
+  speechInflight.set(key, promise);
   return promise;
 }
 
-// Prefetch runs one synthesis at a time in the background so the first tap
-// on a word usually plays instantly from cache.
-let prefetchChain: Promise<void> = Promise.resolve();
-function prefetchSpeech(text: string) {
-  for (const chunk of speechChunks(text)) {
-    if (!chunk || speechUrlCache.has(chunk) || speechInflight.has(chunk)) continue;
-    prefetchChain = prefetchChain
-      .then(() => fetchSpeechUrl(chunk))
+// Prefetch warms the cache in the background with a small parallel pool:
+// the old serial chain took ~3s per word, so most of the sticker wall was
+// still cold when tapped and the tap waited on live synthesis. A tap that
+// lands before its prefetch starts fetches directly, bypassing the queue.
+const PREFETCH_CONCURRENCY = 4;
+let prefetchActive = 0;
+const prefetchQueue: Array<{ text: string; kind: SpeechKind }> = [];
+const prefetchQueued = new Set<string>();
+
+function pumpPrefetchQueue() {
+  while (prefetchActive < PREFETCH_CONCURRENCY && prefetchQueue.length > 0) {
+    const job = prefetchQueue.shift();
+    if (!job) break;
+    prefetchQueued.delete(speechKey(job.text, job.kind));
+    if (speechUrlCache.has(speechKey(job.text, job.kind))) continue;
+    prefetchActive += 1;
+    fetchSpeechUrl(job.text, job.kind)
       .then(
         () => undefined,
         () => undefined,
-      );
+      )
+      .finally(() => {
+        prefetchActive -= 1;
+        pumpPrefetchQueue();
+      });
   }
+}
+
+function prefetchSpeech(text: string, kind: SpeechKind = "sentence") {
+  const chunks = kind === "word" ? [text.trim()] : speechChunks(text);
+  for (const chunk of chunks) {
+    if (!chunk) continue;
+    const key = speechKey(chunk, kind);
+    if (speechUrlCache.has(key) || speechInflight.has(key) || prefetchQueued.has(key)) continue;
+    prefetchQueued.add(key);
+    prefetchQueue.push({ text: chunk, kind });
+  }
+  pumpPrefetchQueue();
 }
 
 let speechAudio: HTMLAudioElement | null = null;
@@ -537,7 +617,13 @@ function hapticTap() {
   }
 }
 
-function speak(text: string, rate: number, activeKey?: string, restartOnTap = false) {
+function speak(
+  text: string,
+  rate: number,
+  activeKey?: string,
+  restartOnTap = false,
+  kind: SpeechKind = "sentence",
+) {
   const t = text.trim();
   if (!t) return;
   const key = activeKey ?? t;
@@ -558,7 +644,7 @@ function speak(text: string, rate: number, activeKey?: string, restartOnTap = fa
   const seq = ++speechSeq;
   if (!speechAudio) speechAudio = new Audio();
   const audio = speechAudio;
-  const parts = speechChunks(t);
+  const parts = kind === "word" ? [t] : speechChunks(t);
   if (parts.length === 0) return;
 
   const playUrl = (url: string) => {
@@ -575,14 +661,14 @@ function speak(text: string, rate: number, activeKey?: string, restartOnTap = fa
       return;
     }
     const nextChunk = parts[index + 1];
-    if (nextChunk) prefetchSpeech(nextChunk);
+    if (nextChunk) prefetchSpeech(nextChunk, kind);
     audio.onended = () => {
       if (seq !== speechSeq) return;
       if (index + 1 < parts.length) playFrom(index + 1);
       else setSpeechStatus({ kind: "idle", activeKey: null });
     };
 
-    const cached = speechUrlCache.get(chunk);
+    const cached = speechUrlCache.get(speechKey(chunk, kind));
     if (cached) {
       // Synchronous play inside the tap handler: iOS allows this.
       setSpeechStatus({ kind: "playing", activeKey: key });
@@ -596,7 +682,7 @@ function speak(text: string, rate: number, activeKey?: string, restartOnTap = fa
 
     audio.pause();
     setSpeechStatus({ kind: "loading", activeKey: key });
-    fetchSpeechUrl(chunk)
+    fetchSpeechUrl(chunk, kind)
       .then(async (url) => {
         if (seq !== speechSeq) return;
         try {
@@ -1268,8 +1354,8 @@ function SpeakerButton({
   return (
     <Press
       ariaLabel={playing ? `停止朗读 ${word.korean}` : `朗读 ${word.korean}`}
-      onPressStart={() => prefetchSpeech(word.korean)}
-      onClick={() => speak(word.korean, speed, key)}
+      onPressStart={() => prefetchSpeech(word.korean, "word")}
+      onClick={() => speak(word.korean, speed, key, false, "word")}
       className={
         filled
           ? "glass-tinted flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white"
@@ -1538,7 +1624,7 @@ function StickerTile({
   const pokeSticker = () => {
     setTapTick((n) => n + 1);
     hapticTap();
-    speak(word.korean, speed, `word:${word.id}:${word.korean}`, true);
+    speak(word.korean, speed, `word:${word.id}:${word.korean}`, true, "word");
   };
 
   return (
@@ -1546,7 +1632,7 @@ function StickerTile({
       <button
         type="button"
         aria-label={`戳一下听发音 ${word.korean}，${word.chinese}`}
-        onPointerDown={() => prefetchSpeech(word.korean)}
+        onPointerDown={() => prefetchSpeech(word.korean, "word")}
         onClick={pokeSticker}
         className="relative flex h-36 min-h-0 w-full cursor-pointer items-center justify-center focus:outline-none"
       >
@@ -1593,11 +1679,11 @@ function StickerTile({
         type="button"
         aria-label={`打开 ${word.korean} 贴纸舞台与例句`}
         onPointerDown={() => {
-          prefetchSpeech(word.korean);
+          prefetchSpeech(word.korean, "word");
           if (word.exampleKo) prefetchSpeech(word.exampleKo);
         }}
         onClick={() => {
-          speak(word.korean, speed, `word:${word.id}:${word.korean}`, true);
+          speak(word.korean, speed, `word:${word.id}:${word.korean}`, true, "word");
           onSelect(word);
         }}
         className="sticker-label relative -mt-2.5 inline-flex min-h-0 max-w-[96%] items-center gap-1.5 rounded-[14px] px-3 py-1 transition-transform active:scale-95"
@@ -1699,9 +1785,12 @@ function WordSheet({
   const boingClass = pokeTick === 0 ? "" : pokeTick % 2 === 1 ? "sticker-boing-l" : "sticker-boing-r";
 
   useEffect(() => {
-    prefetchSpeech(word.korean);
+    prefetchSpeech(word.korean, "word");
     if (word.exampleKo) prefetchSpeech(word.exampleKo);
-  }, [word.korean, word.exampleKo]);
+    // Filmstrip neighbours play on tap too; warm them all so switching
+    // words in the detail sheet speaks instantly.
+    for (const sibling of siblings) prefetchSpeech(sibling.korean, "word");
+  }, [word.korean, word.exampleKo, siblings]);
 
   // Stop any playing word/example audio when switching cards or closing the sheet.
   useEffect(() => () => stopSpeech(), [word.id]);
@@ -1709,7 +1798,7 @@ function WordSheet({
   const pokeHero = () => {
     setPokeTick((n) => n + 1);
     hapticTap();
-    speak(word.korean, speed, headPlayKey, true);
+    speak(word.korean, speed, headPlayKey, true, "word");
   };
 
   const update = useMutation({
@@ -1891,7 +1980,7 @@ function WordSheet({
                   onClick={() => {
                     if (item.id !== word.id) {
                       onSelectWord(item);
-                      speak(item.korean, speed, `word:${item.id}:${item.korean}`, true);
+                      speak(item.korean, speed, `word:${item.id}:${item.korean}`, true, "word");
                     }
                   }}
                   className={`relative flex h-11 min-h-0 w-11 shrink-0 items-center justify-center transition-all ${
@@ -1923,7 +2012,7 @@ function WordSheet({
                 <button
                   type="button"
                   aria-label={`戳一戳朗读 ${word.korean}`}
-                  onPointerDown={() => prefetchSpeech(word.korean)}
+                  onPointerDown={() => prefetchSpeech(word.korean, "word")}
                   onClick={pokeHero}
                   className="relative flex h-64 w-64 cursor-pointer items-center justify-center focus:outline-none"
                 >
@@ -2414,7 +2503,7 @@ function PhotoView({
 
   const wordTexts = words.map((w) => w.korean).join("\n");
   useEffect(() => {
-    for (const t of wordTexts.split("\n")) if (t) prefetchSpeech(t);
+    for (const t of wordTexts.split("\n")) if (t) prefetchSpeech(t, "word");
   }, [wordTexts]);
 
   return (
@@ -2591,10 +2680,10 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
 
   useEffect(() => {
     if (current) {
-      prefetchSpeech(current.korean);
+      prefetchSpeech(current.korean, "word");
       if (current.exampleKo) prefetchSpeech(current.exampleKo);
     }
-    if (nextKorean) prefetchSpeech(nextKorean);
+    if (nextKorean) prefetchSpeech(nextKorean, "word");
   }, [current, nextKorean]);
 
   if (session && !current) {
@@ -2740,7 +2829,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
           <Press
             onClick={() => {
               setRevealed(true);
-              speak(current.korean, speed, `word:${current.id}:${current.korean}`);
+              speak(current.korean, speed, `word:${current.id}:${current.korean}`, false, "word");
             }}
             className="glass-tinted mt-5 h-12 w-full rounded-full bg-[var(--accent)] text-[17px] font-semibold text-white"
           >
@@ -2871,9 +2960,13 @@ function LibraryView({
   });
 
   // Same sticker backfill / one-time repair as the home wall, so opening
-  // the library directly also fills in missing cutouts.
+  // the library directly also fills in missing cutouts. Word audio warms
+  // alongside so row speakers play instantly.
   useEffect(() => {
-    for (const word of words.data?.words ?? []) enqueueSticker(word);
+    for (const word of words.data?.words ?? []) {
+      enqueueSticker(word);
+      prefetchSpeech(word.korean, "word");
+    }
   }, [words.data]);
 
   const add = useMutation({
@@ -3129,7 +3222,7 @@ export function App() {
             setRevealQueue({ photoId: res.photoId!, words: detail.words, index: 0 });
             const first = detail.words[0];
             if (first) {
-              prefetchSpeech(first.korean);
+              prefetchSpeech(first.korean, "word");
               setPhotoId(null);
             }
           } else {
@@ -3199,10 +3292,11 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [home.data]);
 
-  // Pre-warm audio for visible home stickers so rapid taps speak with zero latency.
+  // Pre-warm audio for the whole sticker wall + due preview so taps speak
+  // with zero latency (parallel pool + local cache; see prefetchSpeech).
   useEffect(() => {
-    for (const w of recentWords.slice(0, 12)) prefetchSpeech(w.korean);
-  }, [recentWords]);
+    for (const w of [...recentWords, ...duePreview]) prefetchSpeech(w.korean, "word");
+  }, [recentWords, duePreview]);
 
   // Post-capture CapWords sticker unboxing reveal queue (one sticker at a time).
   const [revealQueue, setRevealQueue] = useState<{
@@ -3212,7 +3306,10 @@ export function App() {
   } | null>(null);
 
   useEffect(() => {
-    for (const w of revealQueue?.words ?? []) enqueueSticker(w);
+    for (const w of revealQueue?.words ?? []) {
+      enqueueSticker(w);
+      prefetchSpeech(w.korean, "word");
+    }
   }, [revealQueue]);
 
   // Selected word may come from photo detail before library query loads;

@@ -17,7 +17,12 @@ const KOREAN_VOICE = "avocado_v2:MAI_03_ko_kr";
 // @space/privileged descriptors from this single definePrivilegedContracts).
 export const privilegedContracts = definePrivilegedContracts({
   synthesizeKoreanSpeech: {
-    request: z.object({ text: z.string().trim().min(1).max(200) }),
+    request: z.object({
+      text: z.string().trim().min(1).max(200),
+      // "word" = lone vocabulary item, read as a Korean chunk (see
+      // spokenText); "sentence" = example/collocation, read as-is.
+      kind: z.enum(["word", "sentence"]),
+    }),
     response: z.object({ dataBase64: z.string().min(1) }),
     timeoutMs: 60_000,
   },
@@ -40,13 +45,30 @@ export const privilegedContracts = definePrivilegedContracts({
   },
 });
 
-async function synthesize(text: string): Promise<string> {
+// The TTS voice code-switches isolated loanwords to English even with a
+// Korean voice and --language ko (쇼핑백 alone came out as "shopping
+// bag"; verified 2026-12-27 by ASR: English decoding beat Korean for the
+// bare word, Korean won clearly once a copula was attached). A lone word
+// is therefore read as a Korean chunk — 쇼핑백이에요 / 모니터예요 — which
+// locks the pronunciation to Korean and matches the chunk-based learning
+// style. Sentences already carry Korean grammatical context.
+function spokenText(text: string, kind: "word" | "sentence"): string {
+  const t = text.trim();
+  if (kind !== "word") return t;
+  const bare = t.replace(/[.!?。！？…]+$/u, "");
+  if (!bare || /(이에요|예요|입니다)$/u.test(bare)) return t;
+  const last = bare.charCodeAt(bare.length - 1);
+  const hasBatchim = last >= 0xac00 && last <= 0xd7a3 && (last - 0xac00) % 28 !== 0;
+  return `${bare}${hasBatchim ? "이에요" : "예요"}.`;
+}
+
+async function synthesize(text: string, kind: "word" | "sentence"): Promise<string> {
   const outputPath = join(tmpdir(), `pai-zhao-tts-${randomUUID()}.mp3`);
   try {
     await run("/opt/hatch/bin/tts", [
-      "speak", "--language", "ko", "--voice", KOREAN_VOICE, "--format", "mp3",
+      "speak", "--language", "ko-KR", "--voice", KOREAN_VOICE, "--format", "mp3",
       "--output", outputPath, "--text-stdin",
-    ], 50_000, text);
+    ], 50_000, spokenText(text, kind));
     const bytes = await readFile(outputPath);
     if (bytes.length === 0) throw new Error("tts produced an empty file");
     return bytes.toString("base64");
@@ -193,8 +215,8 @@ async function cutOutSticker(args: {
 }
 
 export const privilegedHandlers = definePrivilegedHandlers(privilegedContracts, {
-  synthesizeKoreanSpeech: async ({ text }) => ({
-    dataBase64: await synthesize(text),
+  synthesizeKoreanSpeech: async ({ text, kind }) => ({
+    dataBase64: await synthesize(text, kind),
   }),
   cutOutSticker: async (args) => ({
     dataBase64: await cutOutSticker(args),
