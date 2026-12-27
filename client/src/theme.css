@@ -206,6 +206,52 @@
   display: none;
 }
 
+/* CapWords-style playful tactile sticker boing on every tap (alternating wobble). */
+@keyframes sticker-boing-l {
+  0%   { transform: scale(1) rotate(0deg); }
+  18%  { transform: scale(0.91, 0.87) rotate(-4.5deg); }
+  48%  { transform: scale(1.11, 1.07) rotate(3.8deg) translateY(-6px); }
+  74%  { transform: scale(0.97, 1.02) rotate(-1.6deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+@keyframes sticker-boing-r {
+  0%   { transform: scale(1) rotate(0deg); }
+  18%  { transform: scale(0.91, 0.87) rotate(4.5deg); }
+  48%  { transform: scale(1.11, 1.07) rotate(-3.8deg) translateY(-6px); }
+  74%  { transform: scale(0.97, 1.02) rotate(1.6deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+.sticker-boing-l {
+  animation: sticker-boing-l 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.sticker-boing-r {
+  animation: sticker-boing-r 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes glow-burst {
+  0%   { transform: scale(0.92); opacity: 0.7; }
+  35%  { transform: scale(1.18); opacity: 1; }
+  100% { transform: scale(1); opacity: 0.82; }
+}
+.glow-burst {
+  animation: glow-burst 440ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes wave-bounce {
+  0%, 100% { transform: scaleY(0.45); }
+  50%      { transform: scaleY(1); }
+}
+.wave-bar {
+  transform-origin: center;
+  animation: wave-bounce 520ms ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sticker-boing-l, .sticker-boing-r, .glow-burst, .wave-bar {
+    animation: none;
+  }
+}
+
 @keyframes pulse-dot {
   0%, 100% { transform: scale(1); opacity: 1; }
   50% { transform: scale(1.5); opacity: 0.6; }

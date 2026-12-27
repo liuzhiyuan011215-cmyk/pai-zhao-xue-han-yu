@@ -544,13 +544,28 @@ function stopSpeech() {
   if (speechStatus.kind !== "idle") setSpeechStatus({ kind: "idle", activeKey: null });
 }
 
-function speak(text: string, rate: number, activeKey?: string) {
+function hapticTap() {
+  try {
+    if (typeof navigator !== "undefined" && "vibrate" in navigator) navigator.vibrate(10);
+  } catch {
+    // ignore unsupported environments
+  }
+}
+
+function speak(text: string, rate: number, activeKey?: string, restartOnTap = false) {
   const t = text.trim();
   if (!t) return;
   const key = activeKey ?? t;
 
-  // Tapping the currently playing speaker stops it.
-  if (speechStatus.kind === "playing" && speechStatus.activeKey === key && speechAudio && !speechAudio.paused) {
+  // Tapping the currently playing speaker stops it — except in playful sticker
+  // tap mode (`restartOnTap`), where rapid taps restart from 0s every time.
+  if (
+    !restartOnTap &&
+    speechStatus.kind === "playing" &&
+    speechStatus.activeKey === key &&
+    speechAudio &&
+    !speechAudio.paused
+  ) {
     stopSpeech();
     return;
   }
@@ -563,10 +578,10 @@ function speak(text: string, rate: number, activeKey?: string) {
     };
   }
   const audio = speechAudio;
-  audio.pause();
 
   const play = (url: string) => {
-    audio.src = url;
+    if (audio.src !== url) audio.src = url;
+    audio.currentTime = 0;
     audio.playbackRate = rate;
     return audio.play();
   };
@@ -577,12 +592,13 @@ function speak(text: string, rate: number, activeKey?: string) {
     setSpeechStatus({ kind: "playing", activeKey: key });
     play(cached).catch(() => {
       if (seq === speechSeq) {
-        setSpeechStatus({ kind: "error", activeKey: null, message: "播放失败，再点一次喇叭" });
+        setSpeechStatus({ kind: "error", activeKey: null, message: "播放失败，再点一次" });
       }
     });
     return;
   }
 
+  audio.pause();
   setSpeechStatus({ kind: "loading", activeKey: key });
   fetchSpeechUrl(t)
     .then(async (url) => {
@@ -599,8 +615,8 @@ function speak(text: string, rate: number, activeKey?: string) {
           activeKey: null,
           message:
             err instanceof DOMException && err.name === "NotAllowedError"
-              ? "发音已生成，再点一次喇叭播放"
-              : "播放失败，再点一次喇叭",
+              ? "发音已就绪，再戳一下播放"
+              : "播放失败，再点一次",
         });
       }
     })
@@ -1332,12 +1348,35 @@ function AnchorThumb({
   );
 }
 
+/** Animated warm-orange sound wave icon matching CapWords ("Dish Soap ((( "). */
+function SoundWaveIcon({ active, size = 20 }: { active: boolean; size?: number }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-flex items-center gap-[2.5px] text-[var(--warm)]"
+      style={{ height: size }}
+    >
+      <span
+        className={`block w-[2.5px] rounded-full bg-current ${active ? "wave-bar" : ""}`}
+        style={{ height: Math.round(size * 0.42), animationDelay: "0ms" }}
+      />
+      <span
+        className={`block w-[2.5px] rounded-full bg-current ${active ? "wave-bar" : ""}`}
+        style={{ height: Math.round(size * 0.78), animationDelay: "120ms" }}
+      />
+      <span
+        className={`block w-[2.5px] rounded-full bg-current ${active ? "wave-bar" : ""}`}
+        style={{ height: Math.round(size * 0.56), animationDelay: "240ms" }}
+      />
+    </span>
+  );
+}
+
 /**
- * CapWords-style frameless die-cut sticker tile:
- * - When a transparent PNG cutout (`stickerUrl`) exists, it floats directly on
- *   the paper canvas with a crisp white contour rim (`.sticker-cutout`).
- * - Before cutout generation, renders a clean compact die-cut badge rather than
- *   a heavy boxed card, with the white sticker pill overlapping the lower edge.
+ * CapWords-style playful frameless sticker tile:
+ * - Tapping the sticker image bounces it in place with a warm glow burst and
+ *   rapid-fires Korean pronunciation on every tap (no jarring navigation).
+ * - Tapping the white paper label below opens the full CapWords stage & lyrics sheet.
  */
 function StickerTile({
   word,
@@ -1350,54 +1389,80 @@ function StickerTile({
   speed: number;
   onSelect: (w: Word) => void;
 }) {
-  const tilt = index % 3 === 0 ? "-rotate-[1.2deg]" : index % 3 === 1 ? "rotate-[1.1deg]" : "-rotate-[0.4deg]";
+  const [tapTick, setTapTick] = useState(0);
+  const tilt = index % 3 === 0 ? "-rotate-[1.4deg]" : index % 3 === 1 ? "rotate-[1.3deg]" : "-rotate-[0.5deg]";
   const x = word.x ?? 50;
   const y = word.y ?? 50;
   const zoom = stickerZoom(word);
+  const boingClass = tapTick === 0 ? "" : tapTick % 2 === 1 ? "sticker-boing-l" : "sticker-boing-r";
+
+  const pokeSticker = () => {
+    setTapTick((n) => n + 1);
+    hapticTap();
+    speak(word.korean, speed, `word:${word.id}:${word.korean}`, true);
+  };
 
   return (
-    <button
-      type="button"
-      aria-label={`${word.korean}，${word.chinese}`}
-      onPointerDown={() => prefetchSpeech(word.korean)}
-      onClick={() => {
-        speak(word.korean, speed, `word:${word.id}:${word.korean}`);
-        onSelect(word);
-      }}
-      className={`group relative flex min-h-0 w-full flex-col items-center px-1 pt-1 text-center transition-transform duration-200 active:scale-[0.95] ${tilt} hover:rotate-0`}
-    >
-      <div className="relative flex h-32 w-full items-center justify-center">
-        {word.stickerUrl ? (
-          <img
-            src={word.stickerUrl}
-            alt={word.chinese}
-            loading="lazy"
-            className="sticker-cutout max-h-32 max-w-[86%] object-contain"
+    <div className={`relative flex w-full flex-col items-center px-1 pt-1 text-center ${tilt}`}>
+      <button
+        type="button"
+        aria-label={`戳一下听发音 ${word.korean}，${word.chinese}`}
+        onPointerDown={() => prefetchSpeech(word.korean)}
+        onClick={pokeSticker}
+        className="relative flex h-36 min-h-0 w-full cursor-pointer items-center justify-center focus:outline-none"
+      >
+        {tapTick > 0 && (
+          <span
+            key={`g-${tapTick}`}
+            aria-hidden="true"
+            className="sticker-glow glow-burst pointer-events-none absolute inset-1 rounded-full"
           />
-        ) : word.photoUrl ? (
-          <div className="sticker-badge h-28 w-28 overflow-hidden rounded-[28px] bg-[var(--surface)]">
+        )}
+        <span key={`s-${tapTick}`} className={`relative flex h-32 w-full items-center justify-center ${boingClass}`}>
+          {word.stickerUrl ? (
             <img
-              src={word.photoUrl}
+              src={word.stickerUrl}
               alt={word.chinese}
               loading="lazy"
-              style={{
-                objectPosition: `${x}% ${y}%`,
-                transformOrigin: `${x}% ${y}%`,
-                transform: `scale(${zoom})`,
-              }}
-              className="h-full w-full object-cover"
+              className="sticker-cutout max-h-32 max-w-[88%] object-contain"
             />
-          </div>
-        ) : (
-          <div className="sticker-badge flex h-24 w-24 items-center justify-center rounded-[26px] bg-[var(--surface)]">
-            <span lang="ko" className="text-3xl font-extrabold text-[var(--text)]">
-              {word.korean.slice(0, 2)}
+          ) : word.photoUrl ? (
+            <span className="sticker-badge block h-28 w-28 overflow-hidden rounded-[28px] bg-[var(--surface)]">
+              <img
+                src={word.photoUrl}
+                alt={word.chinese}
+                loading="lazy"
+                style={{
+                  objectPosition: `${x}% ${y}%`,
+                  transformOrigin: `${x}% ${y}%`,
+                  transform: `scale(${zoom})`,
+                }}
+                className="h-full w-full object-cover"
+              />
             </span>
-          </div>
-        )}
-      </div>
+          ) : (
+            <span className="sticker-badge flex h-24 w-24 items-center justify-center rounded-[26px] bg-[var(--surface)]">
+              <span lang="ko" className="text-3xl font-extrabold text-[var(--text)]">
+                {word.korean.slice(0, 2)}
+              </span>
+            </span>
+          )}
+        </span>
+      </button>
 
-      <span className="sticker-label relative -mt-2.5 inline-flex max-w-[96%] flex-col items-center rounded-[14px] px-3 py-1">
+      <button
+        type="button"
+        aria-label={`打开 ${word.korean} 贴纸舞台与例句`}
+        onPointerDown={() => {
+          prefetchSpeech(word.korean);
+          if (word.exampleKo) prefetchSpeech(word.exampleKo);
+        }}
+        onClick={() => {
+          speak(word.korean, speed, `word:${word.id}:${word.korean}`, true);
+          onSelect(word);
+        }}
+        className="sticker-label relative -mt-2.5 inline-flex min-h-0 max-w-[96%] items-center gap-1.5 rounded-[14px] px-3 py-1 transition-transform active:scale-95"
+      >
         {word.due && (
           <span
             aria-label="待复习"
@@ -1407,8 +1472,8 @@ function StickerTile({
         <span lang="ko" className="max-w-full truncate text-[16px] font-extrabold leading-snug tracking-tight">
           {word.korean}
         </span>
-      </span>
-    </button>
+      </button>
+    </div>
   );
 }
 
@@ -1445,6 +1510,11 @@ function WordSheet({
   word,
   siblings,
   photoContextId,
+  revealMode,
+  revealPosition,
+  onKeepReveal,
+  onDiscardReveal,
+  onOpenOriginalPhoto,
   speed,
   setSpeed,
   onSelectWord,
@@ -1453,6 +1523,11 @@ function WordSheet({
   word: Word;
   siblings: Word[];
   photoContextId: number | null;
+  revealMode?: boolean;
+  revealPosition?: { current: number; total: number } | null;
+  onKeepReveal?: () => void;
+  onDiscardReveal?: () => void;
+  onOpenOriginalPhoto?: () => void;
   speed: number;
   setSpeed: (s: number) => void;
   onSelectWord: (w: Word) => void;
@@ -1462,6 +1537,8 @@ function WordSheet({
   const [editing, setEditing] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [pokeTick, setPokeTick] = useState(0);
+  const detailsRef = useRef<HTMLDivElement>(null);
   const [form, setForm] = useState({
     korean: word.korean,
     chinese: word.chinese,
@@ -1478,11 +1555,18 @@ function WordSheet({
   const invalidate = () => queryClient.invalidateQueries();
   const headPlayKey = `word:${word.id}:${word.korean}`;
   const isHeadPlaying = speech.kind === "playing" && speech.activeKey === headPlayKey;
+  const boingClass = pokeTick === 0 ? "" : pokeTick % 2 === 1 ? "sticker-boing-l" : "sticker-boing-r";
 
   useEffect(() => {
     prefetchSpeech(word.korean);
     if (word.exampleKo) prefetchSpeech(word.exampleKo);
   }, [word.korean, word.exampleKo]);
+
+  const pokeHero = () => {
+    setPokeTick((n) => n + 1);
+    hapticTap();
+    speak(word.korean, speed, headPlayKey, true);
+  };
 
   const update = useMutation({
     mutationFn: () => api.updateWord({ wordId: word.id, ...form }),
@@ -1511,15 +1595,20 @@ function WordSheet({
     },
     onSuccess: () => {
       invalidate();
-      onClose();
+      if (revealMode && onDiscardReveal) onDiscardReveal();
+      else onClose();
     },
     onError: () => setFormError("移出标签失败，请重试"),
   });
 
   const stripWords = useMemo(() => {
-    if (siblings.length <= 1) return [];
+    if (revealMode || siblings.length <= 1) return [];
     return siblings.some((w) => w.id === word.id) ? siblings : [word, ...siblings];
-  }, [siblings, word]);
+  }, [revealMode, siblings, word]);
+
+  const x = word.x ?? 50;
+  const y = word.y ?? 50;
+  const zoom = stickerZoom(word);
 
   return (
     <div
@@ -1542,14 +1631,26 @@ function WordSheet({
           <ChevronLeft size={24} strokeWidth={2.2} />
         </Press>
         <div className="text-center">
-          <p className="date-serif text-[20px] font-medium leading-tight text-[var(--text)]">
+          <p className="date-serif text-[22px] font-medium leading-tight text-[var(--text)]">
             {fmtEditorialDate(word.createdAt)}
           </p>
           <p className="text-[11px] text-[var(--dim)]">
-            {stripWords.length > 1 ? `${stripWords.length} 个单词` : nextReviewLabel(word)}
+            {revealMode && revealPosition
+              ? `新贴纸 ${revealPosition.current} / ${revealPosition.total}`
+              : stripWords.length > 1
+                ? `${stripWords.length} 个单词`
+                : nextReviewLabel(word)}
           </p>
         </div>
-        <div className="relative">
+        <div className="relative flex items-center gap-1.5">
+          {revealMode && onOpenOriginalPhoto && (
+            <Press
+              onClick={onOpenOriginalPhoto}
+              className="flex h-9 items-center rounded-full bg-[var(--surface)] px-3 text-xs font-medium text-[var(--dim)] shadow-sm"
+            >
+              原图
+            </Press>
+          )}
           <Press
             ariaLabel="更多操作"
             onClick={() => {
@@ -1633,7 +1734,7 @@ function WordSheet({
 
       {/* Horizontal mini sticker filmstrip (CapWords top ribbon) */}
       {stripWords.length > 1 && !editing && (
-        <div className="mx-auto w-full max-w-lg px-4 pb-2 pt-1">
+        <div className="mx-auto w-full max-w-lg px-4 pb-1 pt-0.5">
           <div className="no-scrollbar flex items-center gap-3 overflow-x-auto py-1">
             {stripWords.map((item) => {
               const active = item.id === word.id;
@@ -1646,7 +1747,7 @@ function WordSheet({
                   onClick={() => {
                     if (item.id !== word.id) {
                       onSelectWord(item);
-                      speak(item.korean, speed, `word:${item.id}:${item.korean}`);
+                      speak(item.korean, speed, `word:${item.id}:${item.korean}`, true);
                     }
                   }}
                   className={`relative flex h-11 min-h-0 w-11 shrink-0 items-center justify-center transition-all ${
@@ -1668,118 +1769,190 @@ function WordSheet({
         </div>
       )}
 
-      {/* Main scrollable content */}
-      <div className="mx-auto w-full max-w-lg flex-1 overflow-y-auto px-6 pb-safe pt-3">
+      {/* Main scrollable content: Stage first (CapWords video hero), lyrics & TOPIK details below */}
+      <div className="mx-auto w-full max-w-lg flex-1 overflow-y-auto px-6 pb-safe">
         {!editing ? (
-          <div className="pb-10">
-            {/* Hero cutout sticker with warm halo when transparent PNG is ready */}
-            {word.stickerUrl && (
-              <div className="mb-4 flex justify-center">
+          <div className="pb-12">
+            {/* Hero interactive sticker toy stage (matches CapWords Dish Soap video screen) */}
+            <section className="flex min-h-[70dvh] flex-col items-center justify-between py-4 text-center">
+              <div className="flex flex-1 flex-col items-center justify-center">
                 <button
                   type="button"
-                  aria-label={`朗读 ${word.korean}`}
-                  onClick={() => speak(word.korean, speed, headPlayKey)}
-                  className="sticker-glow flex h-44 w-44 items-center justify-center rounded-full p-3 transition-transform active:scale-95"
+                  aria-label={`戳一戳朗读 ${word.korean}`}
+                  onPointerDown={() => prefetchSpeech(word.korean)}
+                  onClick={pokeHero}
+                  className="relative flex h-64 w-64 cursor-pointer items-center justify-center focus:outline-none"
                 >
-                  <img
-                    src={word.stickerUrl}
-                    alt={word.chinese}
-                    className="sticker-cutout max-h-36 max-w-36 object-contain"
+                  <span
+                    key={`halo-${pokeTick}`}
+                    aria-hidden="true"
+                    className={`sticker-glow pointer-events-none absolute inset-0 rounded-full ${pokeTick > 0 ? "glow-burst" : ""}`}
                   />
+                  <span
+                    key={`hero-${pokeTick}`}
+                    className={`relative flex h-56 w-56 items-center justify-center ${boingClass}`}
+                  >
+                    {word.stickerUrl ? (
+                      <img
+                        src={word.stickerUrl}
+                        alt={word.chinese}
+                        className="sticker-cutout max-h-56 max-w-56 -rotate-[4deg] object-contain"
+                      />
+                    ) : word.photoUrl ? (
+                      <span className="sticker-badge block h-44 w-44 -rotate-[3deg] overflow-hidden rounded-[36px] bg-[var(--surface)]">
+                        <img
+                          src={word.photoUrl}
+                          alt={word.chinese}
+                          style={{
+                            objectPosition: `${x}% ${y}%`,
+                            transformOrigin: `${x}% ${y}%`,
+                            transform: `scale(${zoom})`,
+                          }}
+                          className="h-full w-full object-cover"
+                        />
+                      </span>
+                    ) : (
+                      <span className="sticker-badge flex h-40 w-40 items-center justify-center rounded-[36px] bg-[var(--surface)]">
+                        <span lang="ko" className="text-5xl font-extrabold text-[var(--text)]">
+                          {word.korean.slice(0, 2)}
+                        </span>
+                      </span>
+                    )}
+                  </span>
                 </button>
-              </div>
-            )}
 
-            {/* Editorial bold left-aligned headword */}
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h2 lang="ko" className="text-[36px] font-extrabold leading-[1.12] tracking-tight text-[var(--text)]">
-                  {word.korean}
-                </h2>
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <span className="text-[18px] font-medium text-[var(--dim)]">{word.chinese}</span>
-                  {word.pronunciation && (
-                    <span lang="ko" className="rounded-full bg-[var(--warm)]/12 px-2.5 py-0.5 text-xs font-semibold text-[var(--warm)]">
-                      [{word.pronunciation}]
+                <button
+                  type="button"
+                  onClick={pokeHero}
+                  className="mt-2 inline-flex min-h-0 flex-col items-center focus:outline-none"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <h2 lang="ko" className="text-[32px] font-extrabold leading-tight tracking-tight text-[var(--text)]">
+                      {word.korean}
+                    </h2>
+                    <SoundWaveIcon active={isHeadPlaying} size={22} />
+                  </span>
+                  <span className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                    <span className="text-[17px] font-medium text-[var(--dim)]">{word.chinese}</span>
+                    {word.pronunciation && (
+                      <span lang="ko" className="rounded-full bg-[var(--warm)]/12 px-2 py-0.5 text-xs font-semibold text-[var(--warm)]">
+                        [{word.pronunciation}]
+                      </span>
+                    )}
+                  </span>
+                </button>
+
+                <p className="mt-3 text-xs text-[var(--dim)] opacity-70">
+                  点一点贴纸，听它反复读给你听
+                </p>
+              </div>
+
+              {/* Signature twin circular action buttons matching CapWords video */}
+              <div className="mt-6 flex items-center justify-center gap-10">
+                {revealMode ? (
+                  <>
+                    <Press
+                      ariaLabel="不要这张贴纸"
+                      disabled={unpin.isPending}
+                      onClick={() => unpin.mutate()}
+                      className="flex h-16 w-16 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--dim)] shadow-md"
+                    >
+                      <X size={26} strokeWidth={2.2} />
+                    </Press>
+                    <Press
+                      ariaLabel={
+                        revealPosition && revealPosition.current < revealPosition.total
+                          ? "收下贴纸，看下一张"
+                          : "收下全部贴纸"
+                      }
+                      onClick={() => onKeepReveal?.()}
+                      className="flex h-16 w-16 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--warm)] shadow-md"
+                    >
+                      <Check size={28} strokeWidth={2.6} />
+                    </Press>
+                  </>
+                ) : (
+                  <>
+                    <Press
+                      ariaLabel="查看例句与跟读"
+                      onClick={() => detailsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                      className="flex h-14 items-center gap-1.5 rounded-full bg-[var(--surface)] px-5 text-sm font-semibold text-[var(--text)] shadow-sm"
+                    >
+                      <BookOpen size={16} className="text-[var(--warm)]" /> 例句 · 词源
+                    </Press>
+                    <Press
+                      ariaLabel="收好返回"
+                      onClick={onClose}
+                      className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--warm)] shadow-sm"
+                    >
+                      <Check size={24} strokeWidth={2.6} />
+                    </Press>
+                  </>
+                )}
+              </div>
+            </section>
+
+            {/* Lyrics-style study details below the stage */}
+            <div ref={detailsRef} className="border-t border-[var(--border)] pt-7 text-left">
+              {(word.etymology || word.romanization) && (
+                <div className="mb-5 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
+                  {word.etymology && (
+                    <span className="rounded-full bg-[var(--surface)] px-3 py-1 font-medium text-[var(--text)]/80 shadow-sm">
+                      {word.etymology}
                     </span>
                   )}
+                  {word.romanization && <span className="opacity-75">[{word.romanization}]</span>}
                 </div>
+              )}
+
+              {collocations.length > 0 && (
+                <div className="mb-6 space-y-3">
+                  {collocations.map((c, idx) => {
+                    const key = `col:${c.ko}`;
+                    const playing = speech.kind === "playing" && speech.activeKey === key;
+                    return (
+                      <button
+                        key={`${idx}-${c.ko}`}
+                        type="button"
+                        onClick={() => speak(c.ko, speed, key)}
+                        className={`block w-full min-h-0 text-left transition-opacity ${
+                          playing ? "opacity-100" : "opacity-55 hover:opacity-85"
+                        }`}
+                      >
+                        <p lang="ko" className={`text-[17px] font-semibold leading-snug ${playing ? "text-[var(--warm)]" : "text-[var(--text)]"}`}>
+                          {c.ko}
+                        </p>
+                        {c.zh && <p className="mt-0.5 text-sm text-[var(--dim)]">{c.zh}</p>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {word.exampleKo && (
+                <div className={collocations.length > 0 ? "border-t border-[var(--border)] pt-6" : ""}>
+                  <ExampleSentence
+                    ko={word.exampleKo}
+                    zh={word.exampleZh}
+                    speed={speed}
+                    highlightWord={word.korean}
+                  />
+                  <p className="mt-2 text-[11px] text-[var(--dim)] opacity-75">
+                    点例句任意词从该词念到下一个标点
+                  </p>
+                  <ShadowingBar compareText={word.exampleKo} speed={speed} />
+                </div>
+              )}
+
+              <div className="mt-8 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
+                <StageDots stage={word.stage} />
+                <span>{nextReviewLabel(word)}</span>
+                {word.reviewCount > 0 && <span>· 已复习 {word.reviewCount} 次</span>}
+                {word.photoCount > 1 && <span>· 出现在 {word.photoCount} 张照片</span>}
               </div>
-              <Press
-                ariaLabel={isHeadPlaying ? `停止朗读 ${word.korean}` : `朗读 ${word.korean}`}
-                onPressStart={() => prefetchSpeech(word.korean)}
-                onClick={() => speak(word.korean, speed, headPlayKey)}
-                className={`mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors ${
-                  isHeadPlaying
-                    ? "bg-[var(--warm)] text-white"
-                    : "bg-[var(--warm)]/12 text-[var(--warm)]"
-                }`}
-              >
-                {isHeadPlaying ? <Square size={15} fill="currentColor" /> : <Volume2 size={21} />}
-              </Press>
+
+              {formError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{formError}</p>}
             </div>
-
-            {(word.etymology || word.romanization) && (
-              <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
-                {word.etymology && (
-                  <span className="rounded-full bg-[var(--surface)] px-3 py-1 font-medium text-[var(--text)]/80 shadow-sm">
-                    {word.etymology}
-                  </span>
-                )}
-                {word.romanization && <span className="opacity-75">[{word.romanization}]</span>}
-              </div>
-            )}
-
-            {/* Lyric-style muted collocations above the featured example */}
-            {collocations.length > 0 && (
-              <div className="mt-7 space-y-3">
-                {collocations.map((c, idx) => {
-                  const key = `col:${c.ko}`;
-                  const playing = speech.kind === "playing" && speech.activeKey === key;
-                  return (
-                    <button
-                      key={`${idx}-${c.ko}`}
-                      type="button"
-                      onClick={() => speak(c.ko, speed, key)}
-                      className={`block w-full min-h-0 text-left transition-opacity ${
-                        playing ? "opacity-100" : "opacity-55 hover:opacity-85"
-                      }`}
-                    >
-                      <p lang="ko" className={`text-[17px] font-semibold leading-snug ${playing ? "text-[var(--warm)]" : "text-[var(--text)]"}`}>
-                        {c.ko}
-                      </p>
-                      {c.zh && <p className="mt-0.5 text-sm text-[var(--dim)]">{c.zh}</p>}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Featured lyric-style example sentence with warm target-word highlight */}
-            {word.exampleKo && (
-              <div className="mt-7 border-t border-[var(--border)] pt-6">
-                <ExampleSentence
-                  ko={word.exampleKo}
-                  zh={word.exampleZh}
-                  speed={speed}
-                  highlightWord={word.korean}
-                />
-                <p className="mt-2 text-[11px] text-[var(--dim)] opacity-75">
-                  点例句任意词从该词念到下一个标点
-                </p>
-                <ShadowingBar compareText={word.exampleKo} speed={speed} />
-              </div>
-            )}
-
-            {/* Subtle FSRS memory footer */}
-            <div className="mt-8 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
-              <StageDots stage={word.stage} />
-              <span>{nextReviewLabel(word)}</span>
-              {word.reviewCount > 0 && <span>· 已复习 {word.reviewCount} 次</span>}
-              {word.photoCount > 1 && <span>· 出现在 {word.photoCount} 张照片</span>}
-            </div>
-
-            {formError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{formError}</p>}
           </div>
         ) : (
           <form
@@ -2278,7 +2451,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
         {queue.data && due.length > 0 && (
           <>
             <p className="mt-1.5 text-[15px] leading-relaxed text-[var(--dim)]">
-              {due.length} 个词到期。直接看实物圆点脱口而出韩语，想不起来再点中文提示——跳过中译韩，记得更牢。
+              {due.length} 个词到期。直接看实物贴纸脱口而出韩语，想不起来再点中文提示——跳过中译韩，记得更牢。
             </p>
             <Press
               onClick={() => {
@@ -2735,7 +2908,22 @@ export function App() {
       );
       queryClient.invalidateQueries();
       setTab("photos");
-      setPhotoId(res.photoId);
+      // Open CapWords-style sticker reveal stage for newly captured objects.
+      api
+        .getPhoto({ photoId: res.photoId })
+        .then((detail) => {
+          if (detail.words.length > 0) {
+            setRevealQueue({ photoId: res.photoId!, words: detail.words, index: 0 });
+            const first = detail.words[0];
+            if (first) {
+              prefetchSpeech(first.korean);
+              setPhotoId(null);
+            }
+          } else {
+            setPhotoId(res.photoId);
+          }
+        })
+        .catch(() => setPhotoId(res.photoId));
     },
     onError: () => setUploadError("识别失败，照片已暂存，点重试即可"),
   });
@@ -2798,6 +2986,22 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [home.data]);
 
+  // Pre-warm audio for visible home stickers so rapid taps speak with zero latency.
+  useEffect(() => {
+    for (const w of recentWords.slice(0, 12)) prefetchSpeech(w.korean);
+  }, [recentWords]);
+
+  // Post-capture CapWords sticker unboxing reveal queue (one sticker at a time).
+  const [revealQueue, setRevealQueue] = useState<{
+    photoId: number;
+    words: Word[];
+    index: number;
+  } | null>(null);
+
+  useEffect(() => {
+    for (const w of revealQueue?.words ?? []) enqueueSticker(w);
+  }, [revealQueue]);
+
   // Selected word may come from photo detail before library query loads;
   // fall back to a snapshot passed through onWord.
   const [wordSnapshot, setWordSnapshot] = useState<Word | null>(null);
@@ -2810,6 +3014,16 @@ export function App() {
   };
   const sheetWord = selectedWord ?? wordSnapshot;
   const activeSiblings = wordSiblings.length > 0 ? wordSiblings : (allWords.data?.words ?? recentWords);
+  const revealSnapshot = revealQueue ? (revealQueue.words[revealQueue.index] ?? null) : null;
+  const revealWord = revealSnapshot
+    ? (recentWords.find((w) => w.id === revealSnapshot.id) ?? revealSnapshot)
+    : null;
+  const advanceReveal = () => {
+    setRevealQueue((q) => {
+      if (!q || q.index + 1 >= q.words.length) return null;
+      return { ...q, index: q.index + 1 };
+    });
+  };
 
   useEffect(() => {
     if (selectedWordId == null) {
@@ -2937,10 +3151,13 @@ export function App() {
                 className="mt-4 flex w-full items-center gap-3 rounded-full bg-[var(--surface)] py-2 pl-2.5 pr-4 text-left shadow-sm transition-transform active:scale-[0.98]"
               >
                 {duePreview.length > 0 && (
-                  <span className="flex shrink-0 -space-x-2">
+                  <span className="flex shrink-0 -space-x-1.5">
                     {duePreview.slice(0, 3).map((w) => (
-                      <span key={w.id} className="rounded-full bg-[var(--bg)] ring-2 ring-[var(--surface)]">
-                        <AnchorThumb word={w} sizeClass="h-8 w-8" roundedClass="rounded-full" />
+                      <span
+                        key={w.id}
+                        className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--bg)] p-1 ring-2 ring-[var(--surface)]"
+                      >
+                        <AnchorThumb word={w} sizeClass="h-full w-full" roundedClass="rounded-full" />
                       </span>
                     ))}
                   </span>
@@ -3101,7 +3318,27 @@ export function App() {
         </div>
       )}
 
-      {sheetWord && selectedWordId != null && (
+      {revealWord && revealQueue ? (
+        <WordSheet
+          key={`reveal-${revealWord.id}`}
+          word={revealWord}
+          siblings={revealQueue.words}
+          photoContextId={revealQueue.photoId}
+          revealMode
+          revealPosition={{ current: revealQueue.index + 1, total: revealQueue.words.length }}
+          onKeepReveal={advanceReveal}
+          onDiscardReveal={advanceReveal}
+          onOpenOriginalPhoto={() => {
+            const targetId = revealQueue.photoId;
+            setRevealQueue(null);
+            setPhotoId(targetId);
+          }}
+          speed={speed}
+          setSpeed={setSpeed}
+          onSelectWord={() => undefined}
+          onClose={() => setRevealQueue(null)}
+        />
+      ) : sheetWord && selectedWordId != null ? (
         <WordSheet
           key={sheetWord.id}
           word={sheetWord}
@@ -3115,7 +3352,7 @@ export function App() {
           }}
           onClose={() => setSelectedWordId(null)}
         />
-      )}
+      ) : null}
     </div>
   );
 }
