@@ -1,5 +1,9 @@
 # Muse 拍照背单词
 
+<p align="center">
+  <b>简体中文</b> · <a href="./README.ko.md">한국어</a> · <a href="./README.en.md">English</a>
+</p>
+
 > 基于 Muse Space（TypeScript Web Artifact）打造的 CapWords 风格拍照识物背韩语应用（原名「拍照学韩语」）。
 
 拍下生活中的日常物品，AI 自动识别实物、生成透明去背景的独立物体贴纸，并配齐韩语单词、音变读音、中文释义、汉字词/词源拆解、常用搭配、罗马音和 TOPIK 3–5 级口语例句。支持服务端韩语 TTS 发音（4 路并发预热 + 本地缓存）、贴纸 Q 弹连点发声、例句点词朗读至下个标点、前端录音跟读对比、点图补标、**Anki 开源 FSRS-5** 动态间隔复习与 Anki TSV 导出。
