@@ -29,6 +29,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Settings,
   Square,
   Trash2,
   Volume2,
@@ -46,6 +47,9 @@ setFailureNoticeText((_error, message) =>
 );
 
 type Word = ApiResponse<typeof api, "listWords">["words"][number];
+type Language = Word["language"];
+const LANGUAGE_NAMES = { ko: "韩语", en: "英语" };
+const LANGUAGE_STORAGE_KEY = "pzxhy-language";
 type PhotoMeta = ApiResponse<typeof api, "getHome">["photos"][number];
 type Tab = "photos" | "review" | "library";
 type HomeViewMode = "stickers" | "album";
@@ -55,7 +59,7 @@ const MASTERED_STAGE = 5;
 const PENDING_STORAGE_KEY = "pzxhy-pending-v1";
 const ANALYZE_STAGES = [
   "正在框选画面里的物品…",
-  "正在识别韩语词与汉字词源…",
+  "正在整理发音与常用搭配…",
   "正在生成贴纸与生活例句…",
 ];
 
@@ -94,7 +98,9 @@ function layoutLabels(words: Word[]): PlacedLabel[] {
     .map((word) => {
       const ax = Math.min(96, Math.max(4, word.x ?? 50));
       const ay = Math.min(96, Math.max(4, word.y ?? 50));
-      const halfW = Math.min(18, Math.max(9, word.korean.length * 2.1 + 5));
+      const halfW = word.language === "en"
+        ? Math.min(24, Math.max(13, word.korean.length * 1.2 + 9))
+        : Math.min(18, Math.max(9, word.korean.length * 2.1 + 5));
       const halfH = 5.2;
       return {
         word,
@@ -150,9 +156,11 @@ function layoutLabels(words: Word[]): PlacedLabel[] {
   }));
 }
 
-function buildAnkiTsv(words: Word[]): string {
+function buildAnkiTsv(words: Word[], language: Language): string {
   const esc = (s: string) => s.replace(/[\t\r\n]+/g, " ").trim();
-  const header = ["韩语", "音变读音", "中文", "词源/汉字拆解", "常用搭配", "韩语例句", "例句翻译", "罗马音"].join("\t");
+  const header = language === "en"
+    ? ["英语", "美式音标", "中文", "构词与用法", "常用搭配", "英语例句", "例句翻译"].join("\t")
+    : ["韩语", "音变读音", "中文", "词源/汉字拆解", "常用搭配", "韩语例句", "例句翻译", "罗马音"].join("\t");
   const rows = words.map((w) => {
     const colls = parseCollocations(w.collocations)
       .map((c) => (c.zh ? `${c.ko} (${c.zh})` : c.ko))
@@ -165,7 +173,7 @@ function buildAnkiTsv(words: Word[]): string {
       colls,
       w.exampleKo,
       w.exampleZh,
-      w.romanization,
+      ...(language === "ko" ? [w.romanization] : []),
     ]
       .map(esc)
       .join("\t");
@@ -380,9 +388,11 @@ function Segmented<T extends string>({
 
 /** iOS search field: grey capsule; the clear button pinches out as a droplet when there is text. */
 function SearchField({
+  language,
   value,
   onChange,
 }: {
+  language: Language;
   value: string;
   onChange: (v: string) => void;
 }) {
@@ -425,7 +435,7 @@ function SearchField({
       <input
         {...FIELDS.listWords.query}
         aria-label="搜索单词"
-        placeholder="搜韩语 / 中文 / 汉字词 / 罗马音"
+        placeholder={language === "en" ? "搜英语 / 中文 / 音标" : "搜韩语 / 中文 / 汉字词 / 罗马音"}
         className="min-h-0 min-w-0 flex-1 bg-transparent text-base text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -501,19 +511,19 @@ function rememberSpeech(key: string, url: string) {
     break;
   }
 }
-const speechKey = (text: string, kind: SpeechKind) => `${kind}:${text}`;
+const speechKey = (language: Language, text: string, kind: SpeechKind) => `${language}:${kind}:${text}`;
 
 // Audio bytes persist across sessions in Cache Storage, so a word heard
 // once plays from local storage on the next open — no server round-trip,
 // no MP3 download at tap time. v2 abandons the v1 entries whose isolated
 // loanwords were pronounced in English.
-const SPEECH_CACHE_NAME = "pai-zhao-tts-v2";
+const SPEECH_CACHE_NAME = { ko: "pai-zhao-tts-v2", en: "pai-zhao-tts-en-v1" };
 const speechCacheKey = (text: string, kind: SpeechKind) =>
   `https://tts.local/${kind}/${encodeURIComponent(text)}`;
 
-async function readSpeechCache(text: string, kind: SpeechKind): Promise<Blob | null> {
+async function readSpeechCache(language: Language, text: string, kind: SpeechKind): Promise<Blob | null> {
   try {
-    const cache = await caches.open(SPEECH_CACHE_NAME);
+    const cache = await caches.open(SPEECH_CACHE_NAME[language]);
     const hit = await cache.match(speechCacheKey(text, kind));
     if (!hit) return null;
     return await hit.blob();
@@ -522,9 +532,9 @@ async function readSpeechCache(text: string, kind: SpeechKind): Promise<Blob | n
   }
 }
 
-async function writeSpeechCache(text: string, kind: SpeechKind, blob: Blob) {
+async function writeSpeechCache(language: Language, text: string, kind: SpeechKind, blob: Blob) {
   try {
-    const cache = await caches.open(SPEECH_CACHE_NAME);
+    const cache = await caches.open(SPEECH_CACHE_NAME[language]);
     await cache.put(
       speechCacheKey(text, kind),
       new Response(blob, { headers: { "Content-Type": "audio/mpeg" } }),
@@ -534,16 +544,16 @@ async function writeSpeechCache(text: string, kind: SpeechKind, blob: Blob) {
   }
 }
 
-function fetchSpeechSource(text: string, kind: SpeechKind): Promise<string | Blob> {
-  const key = speechKey(text, kind);
+function fetchSpeechSource(language: Language, text: string, kind: SpeechKind): Promise<string | Blob> {
+  const key = speechKey(language, text, kind);
   const cached = speechUrlCache.get(key);
   if (cached) return Promise.resolve(cached);
   const inflight = speechInflight.get(key);
   if (inflight) return inflight;
   const promise = (async () => {
-    const local = await readSpeechCache(text, kind);
+    const local = await readSpeechCache(language, text, kind);
     if (local) return local;
-    const res = await api.getSpeech({ text, kind });
+    const res = await api.getSpeech({ language, text, kind });
     if (!res.ok) throw new Error(res.error ?? "发音合成失败");
     let blob: Blob | null = null;
     if (res.dataBase64) {
@@ -561,16 +571,16 @@ function fetchSpeechSource(text: string, kind: SpeechKind): Promise<string | Blo
       if (!blob) return res.url;
     }
     if (!blob) throw new Error(res.error ?? "发音合成失败");
-    void writeSpeechCache(text, kind, blob);
+    void writeSpeechCache(language, text, kind, blob);
     return blob;
   })().finally(() => speechInflight.delete(key));
   speechInflight.set(key, promise);
   return promise;
 }
 
-async function fetchSpeechUrl(text: string, kind: SpeechKind): Promise<string> {
-  const key = speechKey(text, kind);
-  const media = await fetchSpeechSource(text, kind);
+async function fetchSpeechUrl(language: Language, text: string, kind: SpeechKind): Promise<string> {
+  const key = speechKey(language, text, kind);
+  const media = await fetchSpeechSource(language, text, kind);
   const cached = speechUrlCache.get(key);
   if (cached) return cached;
   const url = typeof media === "string" ? media : URL.createObjectURL(media);
@@ -584,17 +594,21 @@ async function fetchSpeechUrl(text: string, kind: SpeechKind): Promise<string> {
 // lands before its prefetch starts fetches directly, bypassing the queue.
 const PREFETCH_CONCURRENCY = 4;
 let prefetchActive = 0;
-const prefetchQueue: Array<{ text: string; kind: SpeechKind }> = [];
+type SpeechJob = { language: Language; text: string; kind: SpeechKind };
+const prefetchQueue: SpeechJob[] = [];
 const prefetchQueued = new Set<string>();
-const backgroundWords = new Set<string>();
-const scheduledWords = new WeakSet<Word>();
+const backgroundWords = new Map<string, SpeechJob>();
+let scheduledWords = new WeakSet<Word>();
 
 function warmLibrary(words: Word[]) {
   words.forEach((word, i) => {
     if (scheduledWords.has(word)) return;
     scheduledWords.add(word);
-    if (i < 12) prefetchSpeech(word.korean, "word");
-    else if ("caches" in globalThis) backgroundWords.add(word.korean.trim());
+    if (i < 12) prefetchSpeech(word.language, word.korean, "word");
+    else if ("caches" in globalThis) {
+      const text = word.korean.trim();
+      backgroundWords.set(speechKey(word.language, text, "word"), { language: word.language, text, kind: "word" });
+    }
   });
   pumpPrefetchQueue();
 }
@@ -602,16 +616,16 @@ function warmLibrary(words: Word[]) {
 function pumpPrefetchQueue() {
   while (prefetchActive < PREFETCH_CONCURRENCY) {
     const job = prefetchQueue.shift();
-    const text = job?.text ?? backgroundWords.values().next().value;
-    if (text == null) return;
-    const kind = job?.kind ?? "word";
-    const key = speechKey(text, kind);
+    const next = job ?? backgroundWords.values().next().value;
+    if (!next) return;
+    const { language, text, kind } = next;
+    const key = speechKey(language, text, kind);
     prefetchQueued.delete(key);
-    if (kind === "word") backgroundWords.delete(text);
+    backgroundWords.delete(key);
     if (speechUrlCache.has(key)) continue;
     prefetchActive += 1;
     // Off-screen audio goes to Cache Storage without allocating a permanent object URL.
-    const request = job ? fetchSpeechUrl(text, kind) : fetchSpeechSource(text, kind);
+    const request = job ? fetchSpeechUrl(language, text, kind) : fetchSpeechSource(language, text, kind);
     void request.catch(() => undefined).finally(() => {
       prefetchActive -= 1;
       pumpPrefetchQueue();
@@ -619,15 +633,15 @@ function pumpPrefetchQueue() {
   }
 }
 
-function prefetchSpeech(text: string, kind: SpeechKind = "sentence", priority = false) {
+function prefetchSpeech(language: Language, text: string, kind: SpeechKind = "sentence", priority = false) {
   const chunks = kind === "word" ? [text.trim()] : speechChunks(text);
   for (const chunk of chunks) {
     if (!chunk) continue;
-    const key = speechKey(chunk, kind);
+    const key = speechKey(language, chunk, kind);
     if (speechUrlCache.has(key) || prefetchQueued.has(key)) continue;
     prefetchQueued.add(key);
-    if (priority) prefetchQueue.unshift({ text: chunk, kind });
-    else prefetchQueue.push({ text: chunk, kind });
+    if (priority) prefetchQueue.unshift({ language, text: chunk, kind });
+    else prefetchQueue.push({ language, text: chunk, kind });
   }
   pumpPrefetchQueue();
 }
@@ -636,8 +650,10 @@ function prefetchSpeech(text: string, kind: SpeechKind = "sentence", priority = 
 const visibleSpeech = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(
   (entries) => {
     for (const entry of entries) {
-      const word = (entry.target as HTMLElement).dataset.speech;
-      if (entry.isIntersecting && word) prefetchSpeech(word, "word", true);
+      const { speech, language } = (entry.target as HTMLElement).dataset;
+      if (entry.isIntersecting && speech && (language === "ko" || language === "en")) {
+        prefetchSpeech(language, speech, "word", true);
+      }
     }
   },
   { rootMargin: "240px" },
@@ -671,6 +687,7 @@ function hapticTap() {
 }
 
 function speak(
+  language: Language,
   text: string,
   rate: number,
   activeKey?: string,
@@ -715,16 +732,16 @@ function speak(
       return;
     }
     const nextChunk = parts[index + 1];
-    if (nextChunk) prefetchSpeech(nextChunk, kind, true);
+    if (nextChunk) prefetchSpeech(language, nextChunk, kind, true);
     audio.onended = () => {
       if (seq !== speechSeq) return;
       if (index + 1 < parts.length) playFrom(index + 1);
       else setSpeechStatus({ kind: "idle", activeKey: null });
     };
 
-    const cached = speechUrlCache.get(speechKey(chunk, kind));
+    const cached = speechUrlCache.get(speechKey(language, chunk, kind));
     if (cached) {
-      rememberSpeech(speechKey(chunk, kind), cached);
+      rememberSpeech(speechKey(language, chunk, kind), cached);
       // Synchronous play inside the tap handler: iOS allows this.
       setSpeechStatus({ kind: "playing", activeKey: key });
       playUrl(cached).catch(() => {
@@ -737,7 +754,7 @@ function speak(
 
     audio.pause();
     setSpeechStatus({ kind: "loading", activeKey: key });
-    fetchSpeechUrl(chunk, kind)
+    fetchSpeechUrl(language, chunk, kind)
       .then(async (url) => {
         if (seq !== speechSeq) return;
         try {
@@ -775,6 +792,7 @@ function applySpeechRate(rate: number) {
 // ---------- image compression & pin-mark helpers ----------
 
 type PendingPayload = {
+  language: Language;
   uploadId: string;
   dataBase64: string;
   mimeType: string;
@@ -804,6 +822,7 @@ function loadPendingFromStorage(): PendingPayload | null {
     const parsed = JSON.parse(raw) as Partial<PendingPayload>;
     if (!parsed.dataBase64 || !parsed.mimeType || !parsed.width || !parsed.height) return null;
     return {
+      language: parsed.language === "en" ? "en" : "ko",
       dataBase64: parsed.dataBase64,
       mimeType: parsed.mimeType,
       width: parsed.width,
@@ -815,7 +834,7 @@ function loadPendingFromStorage(): PendingPayload | null {
   }
 }
 
-async function compressImage(file: File): Promise<PendingPayload> {
+async function compressImage(file: File, language: Language): Promise<PendingPayload> {
   const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
   try {
     const maxSide = 1280;
@@ -838,6 +857,7 @@ async function compressImage(file: File): Promise<PendingPayload> {
       mimeType: "image/jpeg",
       width,
       height,
+      language,
       uploadId: crypto.randomUUID(),
     };
   } finally {
@@ -1075,13 +1095,15 @@ function SpeedToggle({
 }
 
 /**
- * Client-only shadowing recorder: record yourself repeating the Korean phrase,
+ * Client-only shadowing recorder: record yourself repeating the phrase,
  * then A/B compare your own voice against the TTS audio. Zero server cost.
  */
 function ShadowingBar({
+  language,
   compareText,
   speed,
 }: {
+  language: Language;
   compareText: string;
   speed: number;
 }) {
@@ -1251,7 +1273,7 @@ function ShadowingBar({
                   audioRef.current.pause();
                   setPlayingMine(false);
                 }
-                speak(compareText, speed, `shadow:${compareText}`);
+                speak(language, compareText, speed, `shadow:${compareText}`);
               }}
               className="flex h-8 items-center gap-1.5 rounded-full bg-[var(--surface)] px-3.5 text-xs font-medium text-[var(--accent)]"
             >
@@ -1283,11 +1305,13 @@ function ShadowingBar({
  * word to the next punctuation mark, with active phrase highlighting.
  */
 function ExampleSentence({
+  language,
   ko,
   zh,
   speed,
   highlightWord,
 }: {
+  language: Language;
   ko: string;
   zh: string;
   speed: number;
@@ -1296,7 +1320,7 @@ function ExampleSentence({
   const speech = useSpeechStatus();
   if (!ko) return null;
   const tokens = sentenceTokens(ko);
-  const targets = targetTokens(tokens, highlightWord ?? "");
+  const targets = targetTokens(tokens, highlightWord ?? "", language);
   const fullKey = `full:${ko}`;
   const isFullPlaying = speech.kind === "playing" && speech.activeKey === fullKey;
 
@@ -1313,7 +1337,7 @@ function ExampleSentence({
   return (
     <div className="flex items-start gap-3">
       <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5" lang="ko">
+        <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5" lang={language}>
           {tokens.map((tok, i) => {
             const playing = activeRange != null && i >= activeRange[0] && i <= activeRange[1];
             const isTarget = targets.has(i);
@@ -1324,9 +1348,9 @@ function ExampleSentence({
                 aria-label={`从 ${tok} 念到下一个标点`}
                 onClick={() => {
                   const { endIndex, text } = sliceToPunctuation(tokens, i);
-                  speak(text, speed, `slice:${ko}:${i}:${endIndex}`);
+                  speak(language, text, speed, `slice:${ko}:${i}:${endIndex}`);
                 }}
-                className={`min-h-0 rounded-md px-0.5 py-0.5 text-[19px] font-semibold leading-snug transition-colors active:bg-[var(--fill-strong)] ${
+                className={`min-h-0 max-w-full [overflow-wrap:anywhere] rounded-md px-0.5 py-0.5 text-[19px] font-semibold leading-snug transition-colors active:bg-[var(--fill-strong)] ${
                   playing
                     ? "bg-[var(--warm)]/15 text-[var(--warm)]"
                     : isTarget
@@ -1343,7 +1367,7 @@ function ExampleSentence({
       </div>
       <Press
         ariaLabel={isFullPlaying ? "停止朗读例句" : "朗读整句例句"}
-        onClick={() => speak(ko, speed, fullKey)}
+        onClick={() => speak(language, ko, speed, fullKey)}
         className={`mt-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors ${
           isFullPlaying
             ? "bg-[var(--warm)] text-white"
@@ -1356,11 +1380,13 @@ function ExampleSentence({
   );
 }
 
-/** High-frequency Korean collocations, each tappable for TTS. */
+/** High-frequency collocations, each tappable for TTS. */
 function CollocationsBlock({
+  language,
   raw,
   speed,
 }: {
+  language: Language;
   raw: string;
   speed: number;
 }) {
@@ -1378,13 +1404,13 @@ function CollocationsBlock({
             <button
               key={`${idx}-${c.ko}`}
               type="button"
-              onClick={() => speak(c.ko, speed, key)}
+              onClick={() => speak(language, c.ko, speed, key)}
               className={`flex min-h-0 items-center justify-between gap-3 rounded-[12px] px-2.5 py-2 text-left transition-colors ${
                 playing ? "bg-[var(--accent)]/15" : "bg-[var(--surface)]/80 active:bg-[var(--fill-strong)]"
               }`}
             >
               <span className="min-w-0 flex-1">
-                <span lang="ko" className={`block text-[15px] font-medium ${playing ? "text-[var(--accent)]" : "text-[var(--text)]"}`}>
+                <span lang={language} className={`block text-[15px] font-medium ${playing ? "text-[var(--accent)]" : "text-[var(--text)]"}`}>
                   {c.ko}
                 </span>
                 {c.zh && <span className="block text-xs text-[var(--dim)]">{c.zh}</span>}
@@ -1427,8 +1453,8 @@ function SpeakerButton({
   return (
     <Press
       ariaLabel={playing ? `停止朗读 ${word.korean}` : `朗读 ${word.korean}`}
-      onPressStart={() => prefetchSpeech(word.korean, "word")}
-      onClick={() => speak(word.korean, speed, key, false, "word")}
+      onPressStart={() => prefetchSpeech(word.language, word.korean, "word")}
+      onClick={() => speak(word.language, word.korean, speed, key, false, "word")}
       className={
         filled
           ? "glass-tinted flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white"
@@ -1673,7 +1699,7 @@ function SoundWaveIcon({ active, size = 20 }: { active: boolean; size?: number }
 /**
  * CapWords-style playful frameless sticker tile:
  * - Tapping the sticker image bounces it in place with a warm glow burst and
- *   rapid-fires Korean pronunciation on every tap (no jarring navigation).
+ *   rapid-fires pronunciation on every tap (no jarring navigation).
  * - Tapping the white paper label below opens the full CapWords stage & lyrics sheet.
  */
 function StickerTile({
@@ -1697,15 +1723,15 @@ function StickerTile({
   const pokeSticker = () => {
     setTapTick((n) => n + 1);
     hapticTap();
-    speak(word.korean, speed, `word:${word.id}:${word.korean}`, true, "word");
+    speak(word.language, word.korean, speed, `word:${word.id}:${word.korean}`, true, "word");
   };
 
   return (
-    <div ref={observeSpeech} data-speech={word.korean} className={`relative flex w-full flex-col items-center px-1 pt-1 text-center ${tilt}`}>
+    <div ref={observeSpeech} data-speech={word.korean} data-language={word.language} className={`relative flex w-full flex-col items-center px-1 pt-1 text-center ${tilt}`}>
       <button
         type="button"
         aria-label={`戳一下听发音 ${word.korean}，${word.chinese}`}
-        onPointerDown={() => prefetchSpeech(word.korean, "word")}
+        onPointerDown={() => prefetchSpeech(word.language, word.korean, "word")}
         onClick={pokeSticker}
         className="relative flex h-36 min-h-0 w-full cursor-pointer items-center justify-center focus:outline-none"
       >
@@ -1740,7 +1766,7 @@ function StickerTile({
             </span>
           ) : (
             <span className="sticker-badge flex h-24 w-24 items-center justify-center rounded-[26px] bg-[var(--surface)]">
-              <span lang="ko" className="text-3xl font-extrabold text-[var(--text)]">
+              <span lang={word.language} className="text-3xl font-extrabold text-[var(--text)]">
                 {word.korean.slice(0, 2)}
               </span>
             </span>
@@ -1752,11 +1778,11 @@ function StickerTile({
         type="button"
         aria-label={`打开 ${word.korean} 贴纸舞台与例句`}
         onPointerDown={() => {
-          prefetchSpeech(word.korean, "word");
-          if (word.exampleKo) prefetchSpeech(word.exampleKo);
+          prefetchSpeech(word.language, word.korean, "word");
+          if (word.exampleKo) prefetchSpeech(word.language, word.exampleKo);
         }}
         onClick={() => {
-          speak(word.korean, speed, `word:${word.id}:${word.korean}`, true, "word");
+          speak(word.language, word.korean, speed, `word:${word.id}:${word.korean}`, true, "word");
           onSelect(word);
         }}
         className="sticker-label relative -mt-2.5 inline-flex min-h-0 max-w-[96%] items-center gap-1.5 rounded-[14px] px-3 py-1 transition-transform active:scale-95"
@@ -1767,7 +1793,7 @@ function StickerTile({
             className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[var(--warm)] ring-2 ring-white"
           />
         )}
-        <span lang="ko" className="max-w-full truncate text-[16px] font-extrabold leading-snug tracking-tight">
+        <span lang={word.language} className="min-w-0 max-w-full [overflow-wrap:anywhere] text-[16px] font-extrabold leading-snug tracking-tight">
           {word.korean}
         </span>
       </button>
@@ -1834,6 +1860,9 @@ function WordSheet({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
+  const { language } = word;
+  const name = LANGUAGE_NAMES[language];
+  const phoneticLabel = language === "en" ? "美式音标" : "音变读音";
   const [editing, setEditing] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -1858,14 +1887,14 @@ function WordSheet({
   const boingClass = pokeTick === 0 ? "" : pokeTick % 2 === 1 ? "sticker-boing-l" : "sticker-boing-r";
 
   useEffect(() => {
-    prefetchSpeech(word.korean, "word", true);
-    if (word.exampleKo) prefetchSpeech(word.exampleKo, "sentence", true);
-  }, [word.korean, word.exampleKo]);
+    prefetchSpeech(word.language, word.korean, "word", true);
+    if (word.exampleKo) prefetchSpeech(word.language, word.exampleKo, "sentence", true);
+  }, [word.language, word.korean, word.exampleKo]);
 
   const pokeHero = () => {
     setPokeTick((n) => n + 1);
     hapticTap();
-    speak(word.korean, speed, headPlayKey, true, "word");
+    speak(word.language, word.korean, speed, headPlayKey, true, "word");
   };
 
   const update = useMutation({
@@ -2043,14 +2072,14 @@ function WordSheet({
                   key={item.id}
                   type="button"
                   ref={observeSpeech}
-                  data-speech={item.korean}
+                  data-speech={item.korean} data-language={item.language}
                   aria-label={`切换到 ${item.korean}`}
                   aria-current={active ? "true" : undefined}
                   onClick={() => {
                     if (item.id !== word.id) {
                       stopSpeech();
                       onSelectWord(item);
-                      speak(item.korean, speed, `word:${item.id}:${item.korean}`, true, "word");
+                      speak(item.language, item.korean, speed, `word:${item.id}:${item.korean}`, true, "word");
                     }
                   }}
                   className={`relative flex h-11 min-h-0 w-11 shrink-0 items-center justify-center transition-all ${
@@ -2082,7 +2111,7 @@ function WordSheet({
                 <button
                   type="button"
                   aria-label={`戳一戳朗读 ${word.korean}`}
-                  onPointerDown={() => prefetchSpeech(word.korean, "word")}
+                  onPointerDown={() => prefetchSpeech(word.language, word.korean, "word")}
                   onClick={pokeHero}
                   className="relative flex h-64 w-64 cursor-pointer items-center justify-center focus:outline-none"
                 >
@@ -2115,7 +2144,7 @@ function WordSheet({
                       </span>
                     ) : (
                       <span className="sticker-badge flex h-40 w-40 items-center justify-center rounded-[36px] bg-[var(--surface)]">
-                        <span lang="ko" className="text-5xl font-extrabold text-[var(--text)]">
+                        <span lang={language} className="text-5xl font-extrabold text-[var(--text)]">
                           {word.korean.slice(0, 2)}
                         </span>
                       </span>
@@ -2126,10 +2155,10 @@ function WordSheet({
                 <button
                   type="button"
                   onClick={pokeHero}
-                  className="mt-2 inline-flex min-h-0 flex-col items-center focus:outline-none"
+                  className="mt-2 inline-flex min-h-0 max-w-full flex-col items-center focus:outline-none"
                 >
-                  <span className="inline-flex items-center gap-2.5">
-                    <h2 lang="ko" className="text-[32px] font-extrabold leading-tight tracking-tight text-[var(--text)]">
+                  <span className="inline-flex max-w-full items-center gap-2.5">
+                    <h2 lang={language} className="min-w-0 [overflow-wrap:anywhere] text-[32px] font-extrabold leading-tight tracking-tight text-[var(--text)]">
                       {word.korean}
                     </h2>
                     <SoundWaveIcon active={isHeadPlaying} size={22} />
@@ -2137,7 +2166,7 @@ function WordSheet({
                   <span className="mt-1 flex flex-wrap items-center justify-center gap-2">
                     <span className="text-[17px] font-medium text-[var(--dim)]">{word.chinese}</span>
                     {word.pronunciation && (
-                      <span lang="ko" className="rounded-full bg-[var(--warm)]/12 px-2 py-0.5 text-xs font-semibold text-[var(--warm)]">
+                      <span lang={language} className="rounded-full bg-[var(--warm)]/12 px-2 py-0.5 text-xs font-semibold text-[var(--warm)]">
                         [{word.pronunciation}]
                       </span>
                     )}
@@ -2248,12 +2277,12 @@ function WordSheet({
                       <button
                         key={`${idx}-${c.ko}`}
                         type="button"
-                        onClick={() => speak(c.ko, speed, key)}
+                        onClick={() => speak(language, c.ko, speed, key)}
                         className={`block w-full min-h-0 text-left transition-opacity ${
                           playing ? "opacity-100" : "opacity-55 hover:opacity-85"
                         }`}
                       >
-                        <p lang="ko" className={`text-[17px] font-semibold leading-snug ${playing ? "text-[var(--warm)]" : "text-[var(--text)]"}`}>
+                        <p lang={language} className={`text-[17px] font-semibold leading-snug ${playing ? "text-[var(--warm)]" : "text-[var(--text)]"}`}>
                           {c.ko}
                         </p>
                         {c.zh && <p className="mt-0.5 text-sm text-[var(--dim)]">{c.zh}</p>}
@@ -2266,6 +2295,7 @@ function WordSheet({
               {word.exampleKo && (
                 <div className={collocations.length > 0 ? "border-t border-[var(--border)] pt-6" : ""}>
                   <ExampleSentence
+                    language={word.language}
                     ko={word.exampleKo}
                     zh={word.exampleZh}
                     speed={speed}
@@ -2274,7 +2304,7 @@ function WordSheet({
                   <p className="mt-2 text-[11px] text-[var(--dim)] opacity-75">
                     点例句任意词从该词念到下一个标点
                   </p>
-                  <ShadowingBar compareText={word.exampleKo} speed={speed} />
+                  <ShadowingBar language={word.language} compareText={word.exampleKo} speed={speed} />
                 </div>
               )}
 
@@ -2293,7 +2323,7 @@ function WordSheet({
             onSubmit={(e) => {
               e.preventDefault();
               if (!form.korean.trim() || !form.chinese.trim()) {
-                setFormError("韩语和中文意思不能为空");
+                setFormError(`${name}和中文意思不能为空`);
                 return;
               }
               setFormError("");
@@ -2302,34 +2332,36 @@ function WordSheet({
             className="pb-10"
           >
             <div className="rounded-[20px] bg-[var(--surface)] [&>*+*]:border-t [&>*+*]:border-[var(--border)]">
-              <FormRow label="韩语">
-                <input {...FIELDS.updateWord.korean} aria-label="韩语" className={formInputCls} value={form.korean} onChange={(e) => setForm({ ...form, korean: e.target.value })} />
+              <FormRow label={name}>
+                <input {...FIELDS.updateWord.korean} aria-label={name} className={formInputCls} value={form.korean} onChange={(e) => setForm({ ...form, korean: e.target.value })} />
               </FormRow>
-              <FormRow label="音变读音">
-                <input {...FIELDS.updateWord.pronunciation} aria-label="音变读音" placeholder="无音变可留空，如 책쌍" className={formInputCls} value={form.pronunciation} onChange={(e) => setForm({ ...form, pronunciation: e.target.value })} />
+              <FormRow label={phoneticLabel}>
+                <input {...FIELDS.updateWord.pronunciation} aria-label={phoneticLabel} placeholder={language === "en" ? "如 kʌp" : "无音变可留空，如 책쌍"} className={formInputCls} value={form.pronunciation} onChange={(e) => setForm({ ...form, pronunciation: e.target.value })} />
               </FormRow>
               <FormRow label="中文意思">
                 <input {...FIELDS.updateWord.chinese} aria-label="中文意思" className={formInputCls} value={form.chinese} onChange={(e) => setForm({ ...form, chinese: e.target.value })} />
               </FormRow>
-              <FormRow label="词源拆解">
-                <input {...FIELDS.updateWord.etymology} aria-label="词源拆解" placeholder="如 冷(냉) 藏(장) 庫(고)" className={formInputCls} value={form.etymology} onChange={(e) => setForm({ ...form, etymology: e.target.value })} />
+              <FormRow label={language === "en" ? "构词用法" : "词源拆解"}>
+                <input {...FIELDS.updateWord.etymology} aria-label={language === "en" ? "构词用法" : "词源拆解"} placeholder={language === "en" ? "如 tooth + brush" : "如 冷(냉) 藏(장) 庫(고)"} className={formInputCls} value={form.etymology} onChange={(e) => setForm({ ...form, etymology: e.target.value })} />
               </FormRow>
-              <FormRow label="罗马音">
-                <input {...FIELDS.updateWord.romanization} aria-label="罗马音" className={formInputCls} value={form.romanization} onChange={(e) => setForm({ ...form, romanization: e.target.value })} />
-              </FormRow>
+              {language === "ko" && (
+                <FormRow label="罗马音">
+                  <input {...FIELDS.updateWord.romanization} aria-label="罗马音" className={formInputCls} value={form.romanization} onChange={(e) => setForm({ ...form, romanization: e.target.value })} />
+                </FormRow>
+              )}
               <FormRow label="常用搭配">
                 <textarea
                   {...FIELDS.updateWord.collocations}
-                  aria-label="常用搭配（每行 韩语|中文）"
+                  aria-label={`常用搭配（每行 ${name}|中文）`}
                   rows={2}
-                  placeholder="每行一条：韩语搭配|中文"
+                  placeholder={`每行一条：${name}搭配|中文`}
                   className={`${formInputCls} resize-none py-1 text-sm leading-snug`}
                   value={form.collocations}
                   onChange={(e) => setForm({ ...form, collocations: e.target.value })}
                 />
               </FormRow>
-              <FormRow label="韩语例句">
-                <input {...FIELDS.updateWord.exampleKo} aria-label="韩语例句" className={formInputCls} value={form.exampleKo} onChange={(e) => setForm({ ...form, exampleKo: e.target.value })} />
+              <FormRow label={`${name}例句`}>
+                <input {...FIELDS.updateWord.exampleKo} aria-label={`${name}例句`} className={formInputCls} value={form.exampleKo} onChange={(e) => setForm({ ...form, exampleKo: e.target.value })} />
               </FormRow>
               <FormRow label="例句翻译">
                 <input {...FIELDS.updateWord.exampleZh} aria-label="例句翻译" className={formInputCls} value={form.exampleZh} onChange={(e) => setForm({ ...form, exampleZh: e.target.value })} />
@@ -2475,12 +2507,12 @@ function LabeledPhoto({
           placed.map(({ word: w, lx, ly }) => (
             <span
               key={w.id}
-              className="absolute -translate-x-1/2 -translate-y-1/2"
-              style={{ left: `${lx}%`, top: `${ly}%` }}
+              className="absolute w-max -translate-x-1/2 -translate-y-1/2"
+              style={{ left: `${lx}%`, top: `${ly}%`, maxWidth: `${2 * Math.min(lx, 100 - lx)}%` }}
             >
               <button
                 type="button"
-                lang="ko"
+                lang={w.language}
                 aria-label={`单词 ${w.korean}，${w.chinese}`}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -2491,10 +2523,10 @@ function LabeledPhoto({
                     ? { outline: "2px solid var(--accent)", outlineOffset: 1 }
                     : undefined
                 }
-                className="photo-pill flex h-8 min-h-8 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-sm font-semibold text-[#1d1d1f] active:scale-95"
+                className="photo-pill flex h-8 max-w-full min-h-8 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-sm font-semibold text-[#1d1d1f] active:scale-95"
               >
                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] ${highlightId === w.id ? "pulse-dot" : ""}`} />
-                {w.korean}
+                <span className="truncate">{w.korean}</span>
                 <Volume2 size={13} className="shrink-0 opacity-55" />
               </button>
             </span>
@@ -2572,10 +2604,9 @@ function PhotoView({
   const photo = detail.data?.photo;
   const words = detail.data?.words ?? [];
 
-  const wordTexts = words.map((w) => w.korean).join("\n");
   useEffect(() => {
-    for (const t of wordTexts.split("\n")) if (t) prefetchSpeech(t, "word");
-  }, [wordTexts]);
+    for (const w of detail.data?.words ?? []) prefetchSpeech(w.language, w.korean, "word");
+  }, [detail.data]);
 
   return (
     <div>
@@ -2622,7 +2653,7 @@ function PhotoView({
             url={photo.url}
             width={photo.width}
             height={photo.height}
-            alt="学习照片，韩语标签钉在物品上"
+            alt="学习照片，单词标签钉在物品上"
             words={words}
             onWord={(w) => onWord(w, photo.id)}
             pinMode={pinMode}
@@ -2651,7 +2682,7 @@ function PhotoView({
                   aria-label={`查看 ${w.korean}`}
                   className="min-w-0 flex-1 py-1 text-left"
                 >
-                  <span lang="ko" className="block truncate text-lg font-semibold text-[var(--text)]">
+                  <span lang={w.language} className="block truncate text-lg font-semibold text-[var(--text)]">
                     {w.korean}
                     {w.pronunciation && <span className="ml-1.5 text-sm font-normal text-[var(--accent)]">[{w.pronunciation}]</span>}
                   </span>
@@ -2684,9 +2715,10 @@ function PhotoView({
 
 // ---------- review ----------
 
-function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) => void }) {
+function ReviewView({ language, speed, setSpeed }: { language: Language; speed: number; setSpeed: (s: number) => void }) {
   const queryClient = useQueryClient();
-  const queue = useQuery({ queryKey: ["reviewQueue"], queryFn: () => api.reviewQueue({}) });
+  const name = LANGUAGE_NAMES[language];
+  const queue = useQuery({ queryKey: ["reviewQueue", language], queryFn: () => api.reviewQueue({ language }) });
   const [session, setSession] = useState<(Word & { practice?: boolean })[] | null>(null);
   const [index, setIndex] = useState(0);
   const [revealed, setRevealed] = useState(false);
@@ -2750,15 +2782,15 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
 
   const due = queue.data?.words ?? [];
   const current = session?.[index];
-  const nextKorean = session?.[index + 1]?.korean;
+  const nextWord = session?.[index + 1];
 
   useEffect(() => {
     if (current) {
-      prefetchSpeech(current.korean, "word", true);
-      if (current.exampleKo) prefetchSpeech(current.exampleKo);
+      prefetchSpeech(current.language, current.korean, "word", true);
+      if (current.exampleKo) prefetchSpeech(current.language, current.exampleKo);
     }
-    if (nextKorean) prefetchSpeech(nextKorean, "word", true);
-  }, [current, nextKorean]);
+    if (nextWord) prefetchSpeech(nextWord.language, nextWord.korean, "word", true);
+  }, [current, nextWord]);
 
   if (session && !current) {
     return (
@@ -2805,7 +2837,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
         {queue.data && due.length > 0 && (
           <>
             <p className="mt-1.5 text-[15px] leading-relaxed text-[var(--dim)]">
-              {due.length} 个词到期。直接看实物贴纸脱口而出韩语，想不起来再点中文提示——跳过中译韩，记得更牢。
+              {due.length} 个词到期。先看贴纸说出{name}，想不起来再点中文提示。
             </p>
             <Press
               onClick={() => {
@@ -2860,7 +2892,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
           <div className="sticker-glow flex h-56 w-56 items-center justify-center rounded-full p-4">
             <img
               src={current.stickerUrl}
-              alt="复习物品贴纸，看实物想韩语"
+              alt={`复习物品贴纸，看实物想${name}`}
               className="sticker-cutout max-h-48 max-w-48 object-contain"
             />
           </div>
@@ -2870,7 +2902,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
           url={current.photoUrl}
           width={current.photoWidth}
           height={current.photoHeight}
-          alt="复习照片，看标记处物品想韩语"
+          alt={`复习照片，看标记处物品想${name}`}
           words={revealed ? [current] : []}
           highlightId={current.id}
           marker={revealed ? undefined : current}
@@ -2887,9 +2919,9 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
             <p className="text-xl font-medium text-[var(--text)]">
               {current.photoUrl
                 ? showHint
-                  ? `标记处是「${current.chinese}」，韩语怎么说？`
-                  : "标记处的物品，韩语怎么说？"
-                : "这个词的韩语怎么说？"}
+                  ? `标记处是「${current.chinese}」，${name}怎么说？`
+                  : `标记处的物品，${name}怎么说？`
+                : `这个词用${name}怎么说？`}
             </p>
             {current.photoUrl && !showHint && (
               <button
@@ -2904,7 +2936,7 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
           <Press
             onClick={() => {
               setRevealed(true);
-              speak(current.korean, speed, `word:${current.id}:${current.korean}`, false, "word");
+              speak(current.language, current.korean, speed, `word:${current.id}:${current.korean}`, false, "word");
             }}
             className="glass-tinted mt-5 h-12 w-full rounded-full bg-[var(--accent)] text-[17px] font-semibold text-white"
           >
@@ -2915,11 +2947,11 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
         <>
           <div className="mt-4 rounded-[24px] bg-[var(--surface)] p-5 text-center">
             <div className="flex items-center justify-center gap-3">
-              <span lang="ko" className="text-4xl font-bold tracking-tight text-[var(--text)]">{current.korean}</span>
+              <span lang={language} className="min-w-0 [overflow-wrap:anywhere] text-4xl font-bold tracking-tight text-[var(--text)]">{current.korean}</span>
               <SpeakerButton word={current} speed={speed} filled />
             </div>
             {current.pronunciation && (
-              <p lang="ko" className="mt-1 text-sm font-medium text-[var(--accent)]">[{current.pronunciation}]</p>
+              <p lang={language} className="mt-1 text-sm font-medium text-[var(--accent)]">[{current.pronunciation}]</p>
             )}
             <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
               <span className="text-base font-medium text-[var(--text)]">{current.chinese}</span>
@@ -2931,17 +2963,18 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
             </div>
             {current.romanization && <p className="mt-1 text-xs text-[var(--dim)]">[{current.romanization}]</p>}
 
-            <CollocationsBlock raw={current.collocations} speed={speed} />
+            <CollocationsBlock language={current.language} raw={current.collocations} speed={speed} />
 
             {current.exampleKo && (
               <div className="mt-4 rounded-[16px] bg-[var(--fill)] p-3.5 text-left">
                 <ExampleSentence
+                  language={current.language}
                   ko={current.exampleKo}
                   zh={current.exampleZh}
                   speed={speed}
                   highlightWord={current.korean}
                 />
-                <ShadowingBar compareText={current.exampleKo} speed={speed} />
+                <ShadowingBar language={current.language} compareText={current.exampleKo} speed={speed} />
               </div>
             )}
           </div>
@@ -3013,9 +3046,11 @@ function ReviewView({ speed, setSpeed }: { speed: number; setSpeed: (s: number) 
 // ---------- library ----------
 
 function LibraryView({
+  language,
   speed,
   onWord,
 }: {
+  language: Language;
   speed: number;
   onWord: (w: Word) => void;
 }) {
@@ -3023,6 +3058,7 @@ function LibraryView({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<LibraryFilter>("all");
   const [showAdd, setShowAdd] = useState(false);
+  const name = LANGUAGE_NAMES[language];
   const [newKorean, setNewKorean] = useState("");
   const [newChinese, setNewChinese] = useState("");
   const [addError, setAddError] = useState("");
@@ -3030,8 +3066,8 @@ function LibraryView({
   // Fetch once and filter client-side: IME composition for Korean stays
   // instantaneous with zero redundant RPC round-trips.
   const words = useQuery({
-    queryKey: ["words", ""],
-    queryFn: () => api.listWords({ query: "" }),
+    queryKey: ["words", language, ""],
+    queryFn: () => api.listWords({ language, query: "" }),
   });
 
   useEffect(() => {
@@ -3040,7 +3076,7 @@ function LibraryView({
   }, [words.data]);
 
   const add = useMutation({
-    mutationFn: () => api.addWord({ korean: newKorean.trim(), chinese: newChinese.trim() }),
+    mutationFn: () => api.addWord({ language, korean: newKorean.trim(), chinese: newChinese.trim() }),
     onSuccess: (res) => {
       if (!res.ok) {
         setAddError(res.error ?? "添加失败");
@@ -3074,6 +3110,7 @@ function LibraryView({
       return (
         w.korean.toLowerCase().includes(q) ||
         w.chinese.includes(q) ||
+        w.pronunciation.toLowerCase().includes(q) ||
         w.romanization.toLowerCase().includes(q) ||
         w.etymology.toLowerCase().includes(q)
       );
@@ -3082,12 +3119,12 @@ function LibraryView({
 
   const exportTsv = () => {
     if (all.length === 0) return;
-    const tsv = buildAnkiTsv(all);
+    const tsv = buildAnkiTsv(all, language);
     const url = URL.createObjectURL(new Blob([tsv], { type: "text/tab-separated-values;charset=utf-8" }));
     const a = document.createElement("a");
     const today = new Date().toISOString().slice(0, 10).replace(/-/g, "");
     a.href = url;
-    a.download = `拍照学韩语-词库-${today}.tsv`;
+    a.download = `拍照学${name}-词库-${today}.tsv`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -3123,7 +3160,7 @@ function LibraryView({
           onSubmit={(e) => {
             e.preventDefault();
             if (!newKorean.trim()) {
-              setAddError("先填韩语词");
+              setAddError(`先填${name}词`);
               return;
             }
             setAddError("");
@@ -3131,8 +3168,8 @@ function LibraryView({
           }}
         >
           <FormGroup>
-            <FormRow label="韩语词">
-              <input {...FIELDS.addWord.korean} aria-label="韩语词" placeholder="如 냉장고" className={formInputCls} value={newKorean} onChange={(e) => setNewKorean(e.target.value)} />
+            <FormRow label={`${name}词`}>
+              <input {...FIELDS.addWord.korean} aria-label={`${name}词`} placeholder={language === "en" ? "如 shopping bag" : "如 냉장고"} className={formInputCls} value={newKorean} onChange={(e) => setNewKorean(e.target.value)} />
             </FormRow>
             <FormRow label="中文意思">
               <input {...FIELDS.addWord.chinese} aria-label="中文意思（可空，自动补全）" placeholder="可空，自动补全词源与例句" className={formInputCls} value={newChinese} onChange={(e) => setNewChinese(e.target.value)} />
@@ -3150,7 +3187,7 @@ function LibraryView({
       )}
 
       <div className="mt-4">
-        <SearchField value={query} onChange={setQuery} />
+        <SearchField language={language} value={query} onChange={setQuery} />
       </div>
 
       {all.length > 0 && (
@@ -3178,7 +3215,7 @@ function LibraryView({
       {list.length > 0 && (
         <div className="mt-4 overflow-hidden rounded-[20px] bg-[var(--surface)] [&>*+*]:border-t [&>*+*]:border-[var(--border)]">
           {list.map((w) => (
-            <div key={w.id} ref={observeSpeech} data-speech={w.korean} className="flex items-center gap-3 py-2 pl-3 pr-2.5">
+            <div key={w.id} ref={observeSpeech} data-speech={w.korean} data-language={w.language} className="flex items-center gap-3 py-2 pl-3 pr-2.5">
               <button
                 type="button"
                 onClick={() => onWord(w)}
@@ -3187,7 +3224,7 @@ function LibraryView({
               >
                 <AnchorThumb word={w} sizeClass="h-12 w-12" />
                 <span className="min-w-0 flex-1">
-                  <span lang="ko" className="block truncate text-lg font-semibold text-[var(--text)]">
+                  <span lang={w.language} className="block truncate text-lg font-semibold text-[var(--text)]">
                     {w.korean}
                     <span className="ml-2 text-sm font-normal text-[var(--dim)]">{w.chinese}</span>
                   </span>
@@ -3234,6 +3271,16 @@ export function App() {
   };
   const speechStatus = useSpeechStatus();
   const [pending, setPending] = useState<PendingPayload | null>(loadPendingFromStorage);
+  const [language, setLanguage] = useState<Language>(() => {
+    if (pending) return pending.language;
+    try {
+      return localStorage.getItem(LANGUAGE_STORAGE_KEY) === "en" ? "en" : "ko";
+    } catch {
+      return "ko";
+    }
+  });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const name = LANGUAGE_NAMES[language];
   const [previewUrl, setPreviewUrl] = useState("");
   const [stored, setStored] = useState(true);
   const restoredUpload = useRef(pending);
@@ -3250,7 +3297,25 @@ export function App() {
   const cameraRef = useRef<HTMLInputElement>(null);
   const albumRef = useRef<HTMLInputElement>(null);
 
-  const home = useQuery({ queryKey: ["home"], queryFn: () => api.getHome({}) });
+  function changeLanguage(next: Language) {
+    if (next === language || uploadLock.current) return;
+    stopSpeech();
+    prefetchQueue.length = 0;
+    prefetchQueued.clear();
+    backgroundWords.clear();
+    scheduledWords = new WeakSet<Word>();
+    setLanguage(next);
+    setHomeView("stickers");
+    setAnalyzeNotice("");
+    setUploadError("");
+    try {
+      localStorage.setItem(LANGUAGE_STORAGE_KEY, next);
+    } catch {
+      // The current session still works when WebView storage is disabled.
+    }
+  }
+
+  const home = useQuery({ queryKey: ["home", language], queryFn: () => api.getHome({ language }) });
   const nextDueAt = home.data?.nextDueAt;
   useEffect(() => {
     const refresh = () => {
@@ -3269,8 +3334,8 @@ export function App() {
   }, [nextDueAt, home.dataUpdatedAt, queryClient]);
   // Keep the open word sheet in sync with fresh data after edits.
   const allWords = useQuery({
-    queryKey: ["words", ""],
-    queryFn: () => api.listWords({ query: "" }),
+    queryKey: ["words", language, ""],
+    queryFn: () => api.listWords({ language, query: "" }),
     enabled: selectedWordId != null && selectedPhotoContextId == null,
   });
   const contextId = revealQueue?.photoId ?? selectedPhotoContextId;
@@ -3355,11 +3420,12 @@ export function App() {
     e.target.value = "";
     if (!file || uploadLock.current || analyze.isPending) return;
     uploadLock.current = "compressing";
+    setSettingsOpen(false);
     stopSpeech();
     setCompressing(true);
     setUploadError("");
     try {
-      const compressed = await compressImage(file);
+      const compressed = await compressImage(file, language);
       uploadLock.current = compressed.uploadId;
       setStored(savePendingToStorage(compressed));
       setPending(compressed);
@@ -3406,7 +3472,7 @@ export function App() {
   }, [home.data]);
 
   useEffect(() => {
-    for (const w of duePreview) prefetchSpeech(w.korean, "word", true);
+    for (const w of duePreview) prefetchSpeech(w.language, w.korean, "word", true);
     warmLibrary(recentWords);
   }, [recentWords, duePreview]);
 
@@ -3429,10 +3495,10 @@ export function App() {
     const next = photoWords.find((w) => w.id === revealQueue.ids[revealQueue.index + 1]);
     if (next) {
       enqueueSticker(next);
-      prefetchSpeech(next.korean, "word", true);
+      prefetchSpeech(next.language, next.korean, "word", true);
     }
     enqueueSticker(revealWord);
-    prefetchSpeech(revealWord.korean, "word", true);
+    prefetchSpeech(revealWord.language, revealWord.korean, "word", true);
     for (const w of photoWords) enqueueSticker(w);
   }, [revealQueue, photoWords, revealWord]);
 
@@ -3511,13 +3577,12 @@ export function App() {
             />
           </>
         ) : tab === "review" ? (
-          <ReviewView speed={speed} setSpeed={setSpeed} />
+          <ReviewView language={language} speed={speed} setSpeed={setSpeed} />
         ) : tab === "library" ? (
-          <LibraryView speed={speed} onWord={(w) => { stopSpeech(); openWord(w, null); }} />
+          <LibraryView language={language} speed={speed} onWord={(w) => { stopSpeech(); openWord(w, null); }} />
         ) : (
           <div>
-            {/* Ultra-clean top bar: editorial switch + album button */}
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <Segmented<HomeViewMode>
                 variant="small"
                 ariaLabel="首页展示切换"
@@ -3537,9 +3602,48 @@ export function App() {
                 >
                   <ImagePlus size={15} className="text-[var(--warm)]" /> 相册
                 </Press>
-                <SpeedToggle speed={speed} setSpeed={setSpeed} />
+                <button
+                  type="button"
+                  aria-label={`设置，当前学习${name}`}
+                  aria-expanded={settingsOpen}
+                  disabled={compressing || !!pending}
+                  onClick={() => setSettingsOpen((open) => !open)}
+                  className="flex h-9 items-center gap-1.5 rounded-full bg-[var(--surface)] px-3 text-xs font-semibold text-[var(--text)] shadow-sm active:scale-95"
+                >
+                  <Settings size={16} className="text-[var(--dim)]" /> {name}
+                </button>
               </div>
             </div>
+
+            {settingsOpen && (
+              <section aria-label="设置" className="mt-4 rounded-[22px] bg-[var(--surface)] px-4 pb-4 pt-2 text-[var(--text)] shadow-sm">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-lg font-bold">设置</h2>
+                  <button type="button" aria-label="关闭设置" onClick={() => setSettingsOpen(false)}
+                    className="-mr-2 flex h-10 w-10 items-center justify-center text-[var(--dim)]">
+                    <X size={18} />
+                  </button>
+                </div>
+                <div className="flex min-h-14 items-center justify-between gap-3">
+                  <span className="text-[15px] font-medium">学习语言</span>
+                  <Segmented<Language>
+                    variant="small"
+                    className="w-36"
+                    ariaLabel="学习语言"
+                    value={language}
+                    onChange={changeLanguage}
+                    options={[{ value: "ko", label: "韩语" }, { value: "en", label: "英语" }]}
+                  />
+                </div>
+                <div className="flex min-h-14 items-center justify-between gap-3 border-t border-[var(--border)]">
+                  <span className="text-[15px] font-medium">朗读速度</span>
+                  <SpeedToggle speed={speed} setSpeed={setSpeed} />
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                  照片、单词和复习进度按语言分开保存。切换后，原来的记录都会保留。
+                </p>
+              </section>
+            )}
 
             <input ref={cameraRef} type="file" accept="image/*" capture="environment" aria-label="拍照" className="hidden" onChange={handleFile} />
             <input ref={albumRef} type="file" accept="image/*" aria-label="从相册选照片" className="hidden" onChange={handleFile} />
@@ -3548,7 +3652,7 @@ export function App() {
               <CaptureScanOverlay
                 previewUrl={previewUrl}
                 isPending={analyze.isPending}
-                stageText={ANALYZE_STAGES[analyzeStep] ?? ANALYZE_STAGES[0]}
+                stageText={`${name} · ${ANALYZE_STAGES[analyzeStep] ?? ANALYZE_STAGES[0]}`}
                 errorText={stored ? uploadError : `${uploadError}。照片仅在本页保留，请勿刷新`}
                 onRetry={() => {
                   if (analyze.isPending || uploadLock.current !== pending.uploadId) return;
@@ -3593,7 +3697,7 @@ export function App() {
               <div className="py-20 text-center">
                 <p className="date-serif text-2xl font-medium text-[var(--text)]">拍下身边的第一个物品</p>
                 <p className="mx-auto mt-2.5 max-w-xs text-sm leading-relaxed text-[var(--dim)]">
-                  点底部彩色快门拍下眼前的物品，它会变成一张干净的韩语贴纸，随时点开听发音、看例句。
+                  点下彩色快门，把身边的物品变成{name}贴纸。点贴纸听发音，点单词看例句。
                 </p>
               </div>
             )}
@@ -3674,7 +3778,7 @@ export function App() {
                 <button
                   type="button"
                   disabled={compressing}
-                  aria-label={compressing ? "正在处理照片" : "拍照识物"}
+                  aria-label={compressing ? "正在处理照片" : `拍照学${name}`}
                   onClick={() => cameraRef.current?.click()}
                   className="pointer-events-auto relative flex h-[70px] w-[70px] items-center justify-center rounded-full bg-[var(--surface)] shadow-[0_10px_28px_rgba(20,24,38,0.18)] transition-transform active:scale-90"
                 >
@@ -3695,6 +3799,7 @@ export function App() {
           value={tab}
           onChange={(key) => {
             stopSpeech();
+            setSettingsOpen(false);
             setTab(key);
             if (key === "photos") {
               setPhotoId(null);

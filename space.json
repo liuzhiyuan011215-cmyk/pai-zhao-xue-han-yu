@@ -1,7 +1,7 @@
 {
-  "description": "A photo-based Korean vocabulary learning space where the user uploads photos of everyday objects and each object gets a Korean word label with pronunciation playback, example sentence, and spaced review reminders.",
+  "description": "Learn Korean or English from everyday photos with spoken labels, example sentences, and separate spaced reviews for each language.",
   "entry": "client/dist/index.html",
-  "name": "拍照学韩语",
+  "name": "拍照背单词",
   "platformVersion": 33,
   "runtime": "typescript",
   "slug": "pai-zhao-xue-han-yu"

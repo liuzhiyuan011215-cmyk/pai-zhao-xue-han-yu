@@ -6,11 +6,7 @@ import { join } from "node:path";
 import { definePrivilegedContracts, definePrivilegedHandlers, z } from "@hatch/space-sdk";
 import { encodePng, keyOutBackdrop, type RgbaImage } from "./sticker-image";
 
-// Muse's own TTS (the bundled /opt/hatch/bin/tts CLI) with a Korean voice.
-// The user's phone has no Korean system voice, so pronunciation audio is
-// synthesized here on the host and cached by the action as a blob; the
-// client just plays the MP3. Text goes in over stdin, never through a
-// shell, and voice/language are fixed.
+// Host TTS. Keep the verified Korean voice and let Muse select its en-US voice.
 const KOREAN_VOICE = "avocado_v2:MAI_03_ko_kr";
 
 // One contract group for both host capabilities (the build generates the
@@ -23,6 +19,11 @@ export const privilegedContracts = definePrivilegedContracts({
       // spokenText); "sentence" = example/collocation, read as-is.
       kind: z.enum(["word", "sentence"]),
     }),
+    response: z.object({ dataBase64: z.string().min(1) }),
+    timeoutMs: 60_000,
+  },
+  synthesizeEnglishSpeech: {
+    request: z.object({ text: z.string().trim().min(1).max(200) }),
     response: z.object({ dataBase64: z.string().min(1) }),
     timeoutMs: 60_000,
   },
@@ -62,13 +63,14 @@ function spokenText(text: string, kind: "word" | "sentence"): string {
   return `${bare}${hasBatchim ? "이에요" : "예요"}.`;
 }
 
-async function synthesize(text: string, kind: "word" | "sentence"): Promise<string> {
+async function synthesize(text: string, language: "ko" | "en"): Promise<string> {
+  const voice = language === "ko" ? ["ko-KR", "--voice", KOREAN_VOICE] : ["en-US"];
   const outputPath = join(tmpdir(), `pai-zhao-tts-${randomUUID()}.mp3`);
   try {
     await run("/opt/hatch/bin/tts", [
-      "speak", "--language", "ko-KR", "--voice", KOREAN_VOICE, "--format", "mp3",
+      "speak", "--language", ...voice, "--format", "mp3",
       "--output", outputPath, "--text-stdin",
-    ], 50_000, spokenText(text, kind));
+    ], 50_000, text);
     const bytes = await readFile(outputPath);
     if (bytes.length === 0) throw new Error("tts produced an empty file");
     return bytes.toString("base64");
@@ -168,7 +170,7 @@ async function cutOutSticker(args: {
     // One retry when the model ignores the magenta backdrop or the keying
     // coverage looks wrong; a clean cutout usually lands in ~6s.
     const deadline = Date.now() + 225_000;
-    const preferGreen = /粉色|粉红|玫红|紫色|品红|분홍|핑크|보라|자주색/.test(args.chinese + args.korean);
+    const preferGreen = /粉色|粉红|玫红|紫色|品红|분홍|핑크|보라|자주색|pink|purple|magenta|violet/i.test(args.chinese + args.korean);
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       const remaining = deadline - Date.now();
@@ -216,7 +218,10 @@ async function cutOutSticker(args: {
 
 export const privilegedHandlers = definePrivilegedHandlers(privilegedContracts, {
   synthesizeKoreanSpeech: async ({ text, kind }) => ({
-    dataBase64: await synthesize(text, kind),
+    dataBase64: await synthesize(spokenText(text, kind), "ko"),
+  }),
+  synthesizeEnglishSpeech: async ({ text }) => ({
+    dataBase64: await synthesize(text, "en"),
   }),
   cutOutSticker: async (args) => ({
     dataBase64: await cutOutSticker(args),

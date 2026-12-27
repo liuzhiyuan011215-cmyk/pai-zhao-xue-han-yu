@@ -32,3 +32,13 @@ test('price, time and decimals keep internal punctuation during point reading an
   const text = '가'.repeat(197) + ' 1,500원에 샀어요.';
   assert.equal(speechChunks(text)[1], '1,500원에 샀어요.');
 });
+
+test('English highlights whole words and phrases including case and common plural forms', () => {
+  const words = sentenceTokens('A Shopping bag, two shopping bags, and a shoppingbag.');
+  assert.deepEqual([...targetTokens(words,'shopping bag','en')],[1,2,4,5]);
+  assert.deepEqual([...targetTokens(sentenceTokens("The cup’s lid fits both cups, not cupboards."),'cup','en')],[1,5]);
+  assert.deepEqual([...targetTokens(sentenceTokens('Boxes of fresh berries.'),'box','en')],[0]);
+  assert.deepEqual([...targetTokens(sentenceTokens('Boxes of fresh berries.'),'berry','en')],[3]);
+  assert.deepEqual([...targetTokens(sentenceTokens('Ice, cream and sugar.'),'ice cream','en')],[]);
+  assert.equal(sliceToPunctuation(words,1).text,'Shopping bag,');
+});

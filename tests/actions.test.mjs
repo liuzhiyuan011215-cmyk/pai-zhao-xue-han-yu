@@ -17,7 +17,7 @@ function load(file, env, result) {
   return Function(...Object.keys(env), stripTypeScriptTypes(src) + '\nreturn ' + result)(...Object.values(env));
 }
 const schema = load('schema', sqlite, '{words,photos,wordAnchors,blobCleanup}');
-const actions = load('actions', {...orm,...fsrs,z,schema,defineAction:x=>x,privilegedContracts:{}}, 'Actions');
+const actions = load('actions', {...orm,...fsrs,z,schema,defineAction:x=>x,privilegedContracts:{synthesizeKoreanSpeech:'ko',synthesizeEnglishSpeech:'en'}}, 'Actions');
 const item = {korean:'컵',chinese:'杯子',romanization:'keop',pronunciation:'',etymology:'',collocations:[],example_ko:'컵을 주세요.',example_zh:'请给我杯子',x:35,y:20};
 const photo = {uploadId:'A',mimeType:'image/jpeg',dataBase64:'eA=='.padStart(100,'A'),width:100,height:100};
 const anchor = {wordId:1,photoId:1};
@@ -228,4 +228,132 @@ test('discarding a stale already-unpinned card never deletes the saved word',asy
   await call('removeAnchor',anchor);
   assert.equal((await call('removeAnchor',{...anchor,discardIfNew:true})).wordDeleted,false);
   assert.equal((await call('getHome')).totalWords,1);
+});
+
+const en = {language:'en'};
+const englishItem = {english:'shopping bag',chinese:'购物袋',pronunciation:'ʃɑpɪŋ bæɡ',etymology:'shopping + bag',
+  collocations:[{en:'carry a shopping bag',zh:'提购物袋'}], example_en:'I need a shopping bag.',example_zh:'我需要一个购物袋。',x:35,y:20};
+
+test('capture, pin and review use the chosen language while old clients stay Korean',async t=>{
+  const {call,ctx}=setup(t);
+  const koPhoto=await call('analyzePhoto',photo);
+  assert.equal((await call('getHome',en)).totalWords,0);
+  const prompts=[];
+  ctx.inference.complete=async(prompt,{schema})=>{
+    prompts.push(prompt);
+    return schema.parse({items:[englishItem,{...englishItem,english:'Shopping  Bag'}],...englishItem});
+  };
+  const upload={...photo,...en,uploadId:'B'};
+  const saved=await call('analyzePhoto',upload);
+  assert.equal(saved.newWordCount,1);
+  assert.equal(saved.wordCount,1);
+  assert.deepEqual(await call('analyzePhoto',upload),saved);
+  assert.equal((await call('analyzePhoto',{...photo,...en})).ok,false);
+  const pin=await call('pinWordAtPoint',{...photo,photoId:saved.photoId,x:60,y:20});
+  assert(pin.ok && !pin.isNew);
+  assert.equal(pin.word.language,'en');
+  assert.equal(pin.word.exampleKo,englishItem.example_en);
+  assert.equal(pin.word.collocations,'carry a shopping bag|提购物袋');
+  assert.equal(pin.word.romanization,'');
+  assert.equal(prompts.length,2);
+  for(const prompt of prompts) {
+    assert.match(prompt,/英语/);
+    assert.doesNotMatch(prompt,/韩语|TOPIK|컵/);
+  }
+  const home=await call('getHome',en);
+  assert.deepEqual(home.photos.map(p=>p.id),[saved.photoId]);
+  assert.equal(home.totalWords,1);
+  assert.deepEqual(home.duePreview.map(w=>w.korean),['shopping bag']);
+  assert.deepEqual((await call('getHome')).photos.map(p=>p.id),[koPhoto.photoId]);
+  assert.deepEqual((await call('getReviewStats',en)).dueWords,['shopping bag']);
+  assert.deepEqual((await call('getReviewStats')).dueWords,['컵']);
+  assert.deepEqual((await call('listWords',{...en,query:'BAG'})).words.map(w=>w.id),[pin.word.id]);
+  assert((await call('gradeWord',{...grade,wordId:pin.word.id})).ok);
+  assert.equal((await call('reviewQueue',en)).words.length,0);
+  assert.equal((await call('reviewQueue')).words[0].language,'ko');
+  assert.equal((await call('getHome')).nextDueAt,null);
+  assert.equal((await call('getHome',en)).nextDueAt,(await call('reviewQueue',en)).nextDueAt);
+  await call('deletePhoto',{photoId:saved.photoId});
+  assert.equal((await call('listWords',en)).words[0].reviewCount,1);
+  assert.equal((await call('getHome')).photos.length,1);
+});
+
+test('manual entry and edits deduplicate within a language, preserving English word boundaries',async t=>{
+  const {call,ctx}=setup(t);
+  assert((await call('addWord',{korean:'USB'})).ok);
+  ctx.inference.complete=async(prompt,{schema})=>{
+    assert.match(prompt,/英语/);
+    return schema.parse({items:[englishItem],...englishItem});
+  };
+  const usb=await call('addWord',{...en,korean:'USB'});
+  assert(usb.ok);
+  assert(!(await call('addWord',{...en,korean:'usb'})).ok);
+  const capture=await call('analyzePhoto',{...photo,...en});
+  assert(capture.ok);
+  const newWord=await call('addWord',{...en,korean:'ice cream'});
+  assert(newWord.ok);
+  assert((await call('addWord',{...en,korean:'icecream'})).ok);
+  const [word]=(await call('listWords',{...en,query:'usb'})).words;
+  assert.equal(word.pronunciation,englishItem.pronunciation);
+  assert.equal(word.romanization,'');
+  assert(!(await call('updateWord',{...word,wordId:usb.wordId,korean:'Ice  Cream'})).ok);
+  assert((await call('updateWord',{...word,wordId:usb.wordId,korean:'USB drive'})).ok);
+  assert(!(await call('addWord',{...en,korean:'USB DRIVE'})).ok);
+  assert.deepEqual((await call('listWords')).words.map(w=>w.korean),['USB']);
+  await assert.rejects(call('getHome',{language:'fr'}));
+});
+
+test('English and Korean never share MP3s, even for the same spelling',async t=>{
+  const {call,ctx}=setup(t);
+  await call('addWord',{korean:'USB'});
+  ctx.inference.complete=async()=>englishItem;
+  await call('addWord',{...en,korean:'USB',chinese:'接口'});
+  const calls=[];
+  ctx.executePrivileged=async(contract,args)=>{calls.push([contract,args.text]);return {dataBase64:'YQ=='}};
+  const word={kind:'word',text:'USB'};
+  const [koClip,enClip]=await Promise.all([call('getSpeech',word),call('getSpeech',{...word,...en})]);
+  assert.match(koClip.url,/muse-ko-v2/);
+  assert.match(enClip.url,/muse-en-v1/);
+  assert.equal((await call('warmSpeechCache',en)).skipped,1);
+  assert.equal((await call('warmSpeechCache')).skipped,1);
+  const sentence=await call('getSpeech',{...en,text:'Try this cable.'});
+  assert.match(sentence.url,/muse-en-v1/);
+  assert.deepEqual(calls.sort(),[['en','Try this cable.'],['en','USB'],['ko','USB']]);
+});
+
+test('the Muse CLI receives English verbatim and Korean noun endings only in Korean word mode',async()=>{
+  const commands=[];
+  const handlers=load('privileged',{z,definePrivilegedContracts:x=>x,definePrivilegedHandlers:(_,h)=>h,
+    join:()=>'/mock.mp3',tmpdir:()=>'',randomUUID:()=>'',readFile:async()=>Buffer.from('audio'),unlink:async()=>{},
+    spawn:(cmd,args)=>{
+      const child={stdout:{on(){}},stderr:{on(){}},stdin:{on(){},end(text){commands.push({cmd,args,text})}},
+        on(event,fn){if(event==='close')queueMicrotask(()=>fn(0))}};
+      return child;
+    },
+  },'privilegedHandlers');
+  await handlers.synthesizeKoreanSpeech({text:'쇼핑백',kind:'word'});
+  await handlers.synthesizeKoreanSpeech({text:'모니터',kind:'word'});
+  await handlers.synthesizeKoreanSpeech({text:'쇼핑백 주세요.',kind:'sentence'});
+  await handlers.synthesizeEnglishSpeech({text:'shopping bag'});
+  assert.deepEqual(commands.map(c=>c.text),['쇼핑백이에요.','모니터예요.','쇼핑백 주세요.','shopping bag']);
+  assert(commands.every(c=>c.cmd==='/opt/hatch/bin/tts'));
+  assert(commands[0].args.includes('avocado_v2:MAI_03_ko_kr'));
+  assert(commands[3].args.includes('en-US'));
+  assert(!commands[3].args.includes('avocado_v2:MAI_03_ko_kr'));
+});
+
+test('English recognition rejects a wrong-language response without saving a photo, then retries',async t=>{
+  const {call,ctx,files}=setup(t);
+  const upload={...photo,...en};
+  let card={...englishItem,english:'쇼핑백',example_en:'쇼핑백 주세요.'};
+  ctx.inference.complete=async(_,options)=>options.schema.parse({items:[card]});
+  assert(!(await call('analyzePhoto',upload)).ok);
+  assert.equal(files.size,0);
+  card=englishItem;
+  assert((await call('analyzePhoto',upload)).ok);
+  assert.equal((await call('analyzePhoto',{...upload,uploadId:'next'})).knownWordCount,1);
+  const {words}=await call('listWords',{...en,query:'ʃɑ'});
+  assert.equal(words.length,1);
+  assert.equal(words[0].photoCount,2);
+  assert.equal((await call('getHome')).totalWords,0);
 });

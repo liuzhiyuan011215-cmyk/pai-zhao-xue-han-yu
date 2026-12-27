@@ -2,6 +2,7 @@ import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const photos = sqliteTable("photos", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  language: text("language", { enum: ["ko", "en"] }).notNull().default("ko"),
   blobKey: text("blob_key").notNull(),
   uploadId: text("upload_id").unique(),
   width: integer("width").notNull(),
@@ -11,23 +12,22 @@ export const photos = sqliteTable("photos", {
     .$defaultFn(() => new Date()),
 });
 
-// One row per Korean word, globally unique by koreanKey (the Korean form
-// with whitespace removed, lowercased). Photographing the same object again
-// never creates a second row — it only adds another anchor below, so the
-// library, review queue and counts never repeat a word.
+// One row per word per language. Keep the original column names for both languages
+// so existing cards, anchors, sticker keys and review history stay in place.
 export const words = sqliteTable("words", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   // Photo that originally created this word; NULL for manual and pre-0008 words (never auto-deleted with a photo).
   originPhotoId: integer("origin_photo_id"),
+  language: text("language", { enum: ["ko", "en"] }).notNull().default("ko"),
   korean: text("korean").notNull(),
   koreanKey: text("korean_key").notNull().unique(),
   chinese: text("chinese").notNull(),
   romanization: text("romanization").notNull(),
-  // Actual spoken pronunciation when sound-change rules apply (e.g. 책상 → 책쌍).
+  // Korean sound changes (책상 → 책쌍) or English IPA.
   pronunciation: text("pronunciation").notNull().default(""),
   // Hanja breakdown or origin (e.g. 冷(냉) 藏(장) 庫(고) / 固有词 / 外来词 ← monitor).
   etymology: text("etymology").notNull().default(""),
-  // Newline-separated "ko|zh" high-frequency collocations.
+  // Newline-separated "target|zh" high-frequency collocations.
   collocations: text("collocations").notNull().default(""),
   exampleKo: text("example_ko").notNull(),
   exampleZh: text("example_zh").notNull(),

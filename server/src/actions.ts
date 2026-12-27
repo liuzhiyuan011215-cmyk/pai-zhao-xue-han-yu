@@ -6,6 +6,9 @@ import * as schema from "./schema";
 
 // Stage 5 corresponds to FSRS stability >= 30 days (mastered).
 const MASTERED_STAGE = 5;
+const languageSchema = z.enum(["ko", "en"]);
+const languageInput = languageSchema.default("ko");
+type Language = z.infer<typeof languageSchema>;
 
 const nextIntervalsOut = z.object({
   forgot: z.string(),
@@ -15,6 +18,7 @@ const nextIntervalsOut = z.object({
 });
 
 const wordOut = z.object({
+  language: languageSchema,
   id: z.number(),
   photoId: z.number().nullable(),
   korean: z.string(),
@@ -52,10 +56,10 @@ type WordRow = typeof schema.words.$inferSelect;
 type AnchorRow = typeof schema.wordAnchors.$inferSelect;
 type PhotoMeta = { url: string; width: number; height: number };
 
-// Word identity: the Korean form with all whitespace removed, NFC-normalized
-// and lowercased, so 휴대폰 케이스 and 휴대폰케이스 are the same word.
-function koreanKey(korean: string): string {
-  return korean.normalize("NFC").trim().toLowerCase().replace(/\s+/g, "");
+function wordKey(text: string, language: Language): string {
+  const normalized = text.normalize("NFC").trim().toLowerCase();
+  // The space in "en: " cannot occur in legacy Korean keys. Keep English word boundaries.
+  return language === "en" ? "en: " + normalized.replace(/\s+/g, " ") : normalized.replace(/\s+/g, "");
 }
 
 function formatCollocations(items: { ko: string; zh: string }[] | undefined): string {
@@ -71,11 +75,11 @@ function formatCollocations(items: { ko: string; zh: string }[] | undefined): st
     .join("\n");
 }
 
-function cleanPronunciation(korean: string, pronunciation: string | undefined): string {
+function cleanPronunciation(korean: string, pronunciation: string | undefined, language: Language): string {
   const p = (pronunciation ?? "").replace(/^\[|\]$/g, "").trim();
-  if (!p) return "";
+  if (language === "en" || !p) return p;
   // Skip redundant pronunciation identical to the written Korean form.
-  return koreanKey(p) === koreanKey(korean) ? "" : p;
+  return wordKey(p, language) === wordKey(korean, language) ? "" : p;
 }
 
 function toWordOut(
@@ -89,6 +93,7 @@ function toWordOut(
   const preview = scheduleAllGrades(row, now);
   return {
     id: row.id,
+    language: row.language,
     photoId: anchor?.photoId ?? null,
     korean: row.korean,
     chinese: row.chinese,
@@ -205,12 +210,40 @@ const wordFieldsSchema = z.object({
   example_zh: z.string().max(300),
 });
 
-const identifiedItem = wordFieldsSchema.extend({
+const bounds = {
   x: z.number().min(0).max(100),
   y: z.number().min(0).max(100),
   w: z.number().min(5).max(100).optional(),
   h: z.number().min(5).max(100).optional(),
+};
+const identifiedItem = wordFieldsSchema.extend(bounds);
+
+// Give the model English field names. Translate once at the existing storage boundary.
+const englishFields = z.object({
+  english: z.string().trim().min(1).max(60).regex(/[a-zA-Z]/),
+  chinese: wordFieldsSchema.shape.chinese,
+  pronunciation: z.string().trim().min(1).max(100),
+  etymology: wordFieldsSchema.shape.etymology,
+  collocations: z.array(z.object({ en: z.string().max(74).regex(/[a-zA-Z]/), zh: z.string().max(74) })).max(2).default([]),
+  example_en: z.string().trim().min(1).max(300).regex(/[a-zA-Z]/),
+  example_zh: z.string().trim().min(1).max(300),
 });
+
+function englishCard<T extends z.infer<typeof englishFields>>(item: T) {
+  return {
+    ...item, korean: item.english, romanization: "", example_ko: item.example_en,
+    collocations: item.collocations.map(({ en, zh }) => ({ ko: en, zh })),
+  };
+}
+
+const ENGLISH_FIELD_PROMPT = [
+  "生成日常美式英语学习卡。只用英语和简体中文。",
+  "- english：常用英语单词或短语，普通名词用小写单数，保留常用复数形式，不加冠词。",
+  "- chinese：简明中文释义。pronunciation：美式英语国际音标 IPA，不加斜线或方括号。",
+  "- etymology：用中文简述构词或用法，不确定时留空，不要编造词源。",
+  "- collocations：1-2 个常用英语搭配，en 为英语，zh 为中文。",
+  "- example_en：一句自然的生活口语，用到这个单词或短语的原形。example_zh：对应的中文翻译。",
+].join("\n");
 
 const WORD_FIELD_PROMPT = [
   "每个实物给出：",
@@ -253,16 +286,17 @@ async function removeNewWords(ctx: Ctx, photoId: number, ids: number[]) {
   return removed.length > 0;
 }
 
-async function saveLabels(ctx: Ctx, photoId: number, items: z.infer<typeof identifiedItem>[]) {
+async function saveLabels(ctx: Ctx, photoId: number, language: Language, items: z.infer<typeof identifiedItem>[]) {
   const db = ctx.db<typeof schema>();
   const now = new Date();
   const added = await db.insert(schema.words).values(items.map((item) => ({
     originPhotoId: photoId,
+    language,
     korean: item.korean.trim(),
-    koreanKey: koreanKey(item.korean),
+    koreanKey: wordKey(item.korean, language),
     chinese: item.chinese.trim(),
     romanization: item.romanization.trim(),
-    pronunciation: cleanPronunciation(item.korean, item.pronunciation),
+    pronunciation: cleanPronunciation(item.korean, item.pronunciation, language),
     etymology: item.etymology.trim(),
     collocations: formatCollocations(item.collocations),
     exampleKo: item.example_ko.trim(),
@@ -274,7 +308,7 @@ async function saveLabels(ctx: Ctx, photoId: number, items: z.infer<typeof ident
   try {
     // Resolve both parents inside the write. A missing parent aborts the entire NOT NULL batch.
     const anchors = await db.insert(schema.wordAnchors).values(items.map((item) => ({
-      wordId: sql`(SELECT id FROM words WHERE korean_key = ${koreanKey(item.korean)})`,
+      wordId: sql`(SELECT id FROM words WHERE korean_key = ${wordKey(item.korean, language)})`,
       photoId: sql`(SELECT id FROM photos WHERE id = ${photoId})`,
       x: Math.min(96, Math.max(4, item.x)),
       y: Math.min(96, Math.max(4, item.y)),
@@ -295,7 +329,7 @@ async function saveLabels(ctx: Ctx, photoId: number, items: z.infer<typeof ident
 const stickerInflight = new Map<string, Promise<{ ok: boolean; stickerUrl: string | null; error: string | null }>>();
 
 // Keep the existing Korean word chunks on v2 and sentence clips on v1.
-async function speechBlobKey(text: string, kind: "word" | "sentence"): Promise<string> {
+async function speechBlobKey(text: string, kind: "word" | "sentence", language: Language): Promise<string> {
   const hashInput = kind === "word" ? `word:${text}` : text;
   let hash: string;
   try {
@@ -311,13 +345,14 @@ async function speechBlobKey(text: string, kind: "word" | "sentence"): Promise<s
     }
     hash = `${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}-${hashInput.length}`;
   }
+  if (language === "en") return `tts/muse-en-v1/${kind}/${hash}.mp3`;
   return kind === "word" ? `tts/muse-ko-v2/${hash}.mp3` : `tts/muse-ko-v1/${hash}.mp3`;
 }
 
 const speechInflight = new Map<string, Promise<{ dataBase64: string; stored: boolean }>>();
 
-async function speechClip(ctx: Ctx, text: string, kind: "word" | "sentence") {
-  const key = await speechBlobKey(text, kind);
+async function speechClip(ctx: Ctx, text: string, kind: "word" | "sentence", language: Language) {
+  const key = await speechBlobKey(text, kind, language);
   if (await ctx.blobs.head(key).catch(() => null)) {
     const url = await ctx.blobs.getUrl(key).catch(() => null);
     if (url) return { url, dataBase64: null, cached: true };
@@ -326,7 +361,9 @@ async function speechClip(ctx: Ctx, text: string, kind: "word" | "sentence") {
   let task = speechInflight.get(key);
   if (!task) {
     task = (async () => {
-      const { dataBase64 } = await ctx.executePrivileged(privilegedContracts.synthesizeKoreanSpeech, { text, kind });
+      const { dataBase64 } = language === "en"
+        ? await ctx.executePrivileged(privilegedContracts.synthesizeEnglishSpeech, { text })
+        : await ctx.executePrivileged(privilegedContracts.synthesizeKoreanSpeech, { text, kind });
       const bytes = Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0));
       if (!bytes.length) throw new Error("empty audio");
       try {
@@ -347,7 +384,7 @@ export const Actions = {
   getHome: defineAction({
     description:
       "Returns recent sticker words, photo list (newest first), word totals, and due-review count for the home screen.",
-    request: z.object({}),
+    request: z.object({ language: languageInput }),
     response: z.object({
       photos: z.array(
         z.object({
@@ -366,11 +403,11 @@ export const Actions = {
       masteredCount: z.number(),
       nextDueAt: z.string().nullable(),
     }),
-    async handler(ctx) {
+    async handler(ctx, { language }) {
       const db = ctx.db<typeof schema>();
       const now = Date.now();
       const [photoRows, anchorCounts, [stats], recentRows, dueRows] = await Promise.all([
-        db.select().from(schema.photos).orderBy(desc(schema.photos.id)),
+        db.select().from(schema.photos).where(eq(schema.photos.language, language)).orderBy(desc(schema.photos.id)),
         db
           .select({
             photoId: schema.wordAnchors.photoId,
@@ -385,12 +422,12 @@ export const Actions = {
             nextDueAt: sql<number | null>`min(case when ${schema.words.nextReviewAt} > ${now} then ${schema.words.nextReviewAt} end)`,
             masteredCount: sql<number>`COALESCE(SUM(CASE WHEN ${schema.words.stage} >= ${MASTERED_STAGE} THEN 1 ELSE 0 END), 0)`,
           })
-          .from(schema.words),
-        db.select().from(schema.words).orderBy(desc(schema.words.id)).limit(60),
+          .from(schema.words).where(eq(schema.words.language, language)),
+        db.select().from(schema.words).where(eq(schema.words.language, language)).orderBy(desc(schema.words.id)).limit(60),
         db
           .select()
           .from(schema.words)
-          .where(lte(schema.words.nextReviewAt, new Date(now)))
+          .where(and(eq(schema.words.language, language), lte(schema.words.nextReviewAt, new Date(now))))
           .orderBy(asc(schema.words.nextReviewAt))
           .limit(4),
       ]);
@@ -424,7 +461,7 @@ export const Actions = {
   }),
 
   getPhoto: defineAction({
-    description: "Returns one photo with its Korean word labels and positions.",
+    description: "Returns one photo with its word labels and positions.",
     request: z.object({ photoId: z.number().int().positive() }),
     response: z.object({
       photo: z
@@ -489,8 +526,9 @@ export const Actions = {
 
   analyzePhoto: defineAction({
     description:
-      "Identifies objects in an uploaded photo and labels each with a Korean word; words already in the library are not duplicated — the photo only gains a label anchor for them.",
+      "Identifies objects in an uploaded photo and labels each with a word; words already in the library are not duplicated — the photo only gains a label anchor for them.",
     request: z.object({
+      language: languageInput,
       uploadId: z.string().min(1).max(80),
       dataBase64: z.string().min(100).max(12_000_000),
       mimeType: z.string(),
@@ -518,9 +556,11 @@ export const Actions = {
         return fail("只支持 JPG / PNG 照片");
       }
       const db = ctx.db<typeof schema>();
+      const { language } = args;
       const existingUpload = async () => {
         const [photo] = await db.select().from(schema.photos).where(eq(schema.photos.uploadId, args.uploadId));
         if (!photo) return null;
+        if (photo.language !== language) return fail("照片的学习语言已确定，请重新选图");
         const rows = await db.select({ origin: schema.words.originPhotoId }).from(schema.wordAnchors)
           .innerJoin(schema.words, eq(schema.words.id, schema.wordAnchors.wordId))
           .where(eq(schema.wordAnchors.photoId, photo.id));
@@ -532,37 +572,45 @@ export const Actions = {
       const saved = await existingUpload();
       if (saved) return saved;
       const knownList = (await db.select({ korean: schema.words.korean }).from(schema.words)
-        .orderBy(desc(schema.words.id)).limit(200)).map((r) => r.korean);
+        .where(eq(schema.words.language, language)).orderBy(desc(schema.words.id)).limit(200)).map((r) => r.korean);
       let items: z.infer<typeof identifiedItem>[];
       try {
-        const res = await ctx.inference.complete(
-          [
-            "这是一张学习者随手拍的生活照片。识别照片中清晰可见的实物，挑最值得学韩语的 4-8 个（优先日常用品、食物、场所设施；不要识别人脸和人物，不要识别纯背景如天空地面）。",
-            WORD_FIELD_PROMPT,
-            "- x / y：实物中心在照片中的位置（百分比 0-100，x 从左、y 从上）。",
-            "- w / h：实物大致占照片宽高的百分比（5-100），用来把它精准裁成单物贴纸卡。",
-            "如果照片里有韩语招牌、菜单、包装文字，把上面的词也作为条目识别出来，位置标在文字处。",
-            knownList.length > 0
-              ? `学习者的词库里已经有这些词：${knownList.join("、")}。优先挑照片里没学过的新物品；已学过的物品只有在画面里新物品不足、或它是画面主体时才选，不要为了凑数把学过的词再选一遍。`
-              : "",
-            "同一个词不要重复。位置要贴准实物，不要都堆在画面中央。",
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          {
-            schema: z.object({ items: z.array(identifiedItem).max(8) }),
-            images: [{ dataBase64: args.dataBase64, mimeType: args.mimeType }],
-            timeout_secs: 120,
-          },
-        );
-        items = res.items;
+        const target = language === "en" ? "英语" : "韩语";
+        const prompt = [
+          `这是一张学习者随手拍的生活照片。识别照片中清晰可见的实物，挑最值得学${target}的 4-8 个（优先日常用品、食物、场所设施；不要识别人脸和人物，不要识别纯背景如天空地面）。`,
+          language === "en" ? ENGLISH_FIELD_PROMPT : WORD_FIELD_PROMPT,
+          "- x / y：实物中心在照片中的位置（百分比 0-100，x 从左、y 从上）。",
+          "- w / h：实物大致占照片宽高的百分比（5-100），用来把它精准裁成单物贴纸卡。",
+          `如果照片里有${target}招牌、菜单、包装文字，把上面的词也作为条目识别出来，位置标在文字处。`,
+          knownList.length > 0
+            ? `学习者的词库里已经有这些词：${knownList.join("、")}。优先挑照片里没学过的新物品；已学过的物品只有在画面里新物品不足、或它是画面主体时才选，不要为了凑数把学过的词再选一遍。`
+            : "",
+          "同一个词不要重复。位置要贴准实物，不要都堆在画面中央。",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const options = {
+          images: [{ dataBase64: args.dataBase64, mimeType: args.mimeType }],
+          timeout_secs: 120,
+        };
+        if (language === "en") {
+          const res = await ctx.inference.complete(prompt, {
+            ...options, schema: z.object({ items: z.array(englishFields.extend(bounds)).max(8) }),
+          });
+          items = res.items.map(englishCard);
+        } else {
+          const res = await ctx.inference.complete(prompt, {
+            ...options, schema: z.object({ items: z.array(identifiedItem).max(8) }),
+          });
+          items = res.items;
+        }
       } catch {
         return fail("识别失败，网络或服务暂时不可用，照片还在，点重试即可");
       }
       // Dedupe within the photo itself (same word spotted twice).
       const seenKeys = new Set<string>();
       items = items.filter((it) => {
-        const key = koreanKey(it.korean);
+        const key = wordKey(it.korean, language);
         if (!key || seenKeys.has(key)) return false;
         seenKeys.add(key);
         return true;
@@ -576,13 +624,13 @@ export const Actions = {
       await ctx.blobs.put(blobKey, bytes, { contentType: args.mimeType });
       try {
         const [photo] = await db.insert(schema.photos)
-          .values({ blobKey, uploadId: args.uploadId, width: args.width, height: args.height })
+          .values({ blobKey, language, uploadId: args.uploadId, width: args.width, height: args.height })
           .onConflictDoNothing({ target: schema.photos.uploadId }).returning();
         if (!photo) {
           await cleanBlobs(ctx, [blobKey]);
           return (await existingUpload()) ?? fail("照片正在保存，请稍后重试");
         }
-        const { added } = await saveLabels(ctx, photo.id, items);
+        const { added } = await saveLabels(ctx, photo.id, language, items);
         ctx.invalidateQueries();
         return { ok: true, photoId: photo.id, wordCount: items.length,
           newWordCount: added.length, knownWordCount: items.length - added.length, error: null };
@@ -600,7 +648,7 @@ export const Actions = {
 
   pinWordAtPoint: defineAction({
     description:
-      "Identifies a single object marked by the user on an existing photo and pins its Korean word anchor there.",
+      "Identifies a single object marked by the user on an existing photo and pins its word anchor there.",
     request: z.object({
       photoId: z.number().int().positive(),
       dataBase64: z.string().min(100),
@@ -623,34 +671,33 @@ export const Actions = {
       const [photo] = await db.select().from(schema.photos).where(eq(schema.photos.id, args.photoId));
       if (!photo) return fail("照片不存在");
 
+      const { language } = photo;
       let item: z.infer<typeof wordFieldsSchema> & { w?: number; h?: number };
       try {
-        item = await ctx.inference.complete(
-          [
-            `照片上画了一个醒目的蓝色准星圆圈（大约在左起 ${Math.round(args.x)}%、上起 ${Math.round(args.y)}% 的位置）。请只识别圆圈中心指着的那个实物（或圆圈处的韩语文字），不要识别周围其他物体。`,
-            WORD_FIELD_PROMPT,
-            "- w / h：该实物大致占照片宽高的百分比（5-100）。",
-          ].join("\n"),
-          {
-            schema: wordFieldsSchema.extend({
-              w: z.number().min(5).max(100).optional(),
-              h: z.number().min(5).max(100).optional(),
-            }),
-            images: [{ dataBase64: args.dataBase64, mimeType: args.mimeType }],
-            timeout_secs: 90,
-          },
-        );
+        const prompt = [
+          `照片上画了一个醒目的蓝色准星圆圈（大约在左起 ${Math.round(args.x)}%、上起 ${Math.round(args.y)}% 的位置）。请只识别圆圈中心指着的那个实物（或圆圈处的${language === "en" ? "英语" : "韩语"}文字），不要识别周围其他物体。`,
+          language === "en" ? ENGLISH_FIELD_PROMPT : WORD_FIELD_PROMPT,
+          "- w / h：该实物大致占照片宽高的百分比（5-100）。",
+        ].join("\n");
+        const size = { w: bounds.w, h: bounds.h };
+        const options = {
+          images: [{ dataBase64: args.dataBase64, mimeType: args.mimeType }],
+          timeout_secs: 90,
+        };
+        item = language === "en"
+          ? englishCard(await ctx.inference.complete(prompt, { ...options, schema: englishFields.extend(size) }))
+          : await ctx.inference.complete(prompt, { ...options, schema: wordFieldsSchema.extend(size) });
       } catch {
         return fail("识别失败，换个更清楚的位置再点一次");
       }
 
-      const key = koreanKey(item.korean);
+      const key = wordKey(item.korean, language);
       if (!key) return fail("没看清这里是什么，再点一次试试");
 
       const [present] = await db.select({ id: schema.photos.id }).from(schema.photos)
         .where(eq(schema.photos.id, args.photoId));
       if (!present) return fail("照片已移除");
-      const { anchors, added } = await saveLabels(ctx, args.photoId, [{ ...item, x: args.x, y: args.y }]);
+      const { anchors, added } = await saveLabels(ctx, args.photoId, language, [{ ...item, x: args.x, y: args.y }]);
       const anchor = anchors[0];
       if (!anchor) return fail("钉标签失败，请重试");
       const [row] = await db.select().from(schema.words).where(eq(schema.words.id, anchor.wordId));
@@ -795,19 +842,20 @@ export const Actions = {
   }),
 
   listWords: defineAction({
-    description: "Lists all saved Korean words, optionally filtered by a search query, soonest review first.",
-    request: z.object({ query: z.string().max(100).default("") }),
+    description: "Lists all saved words, optionally filtered by a search query, soonest review first.",
+    request: z.object({ language: languageInput, query: z.string().max(100).default("") }),
     response: z.object({ words: z.array(wordOut) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const now = Date.now();
-      const rows = await db.select().from(schema.words).orderBy(asc(schema.words.nextReviewAt));
+      const rows = await db.select().from(schema.words).where(eq(schema.words.language, args.language)).orderBy(asc(schema.words.nextReviewAt));
       const q = args.query.trim().toLowerCase();
       const filtered = q
         ? rows.filter(
             (r) =>
               r.korean.toLowerCase().includes(q) ||
               r.chinese.includes(q) ||
+              r.pronunciation.toLowerCase().includes(q) ||
               r.romanization.toLowerCase().includes(q) ||
               r.etymology.toLowerCase().includes(q),
           )
@@ -824,20 +872,20 @@ export const Actions = {
 
   reviewQueue: defineAction({
     description: "Returns words due for spaced review now, oldest due first, with their photo anchors.",
-    request: z.object({}),
+    request: z.object({ language: languageInput }),
     response: z.object({ words: z.array(wordOut), nextDueAt: z.string().nullable() }),
-    async handler(ctx) {
+    async handler(ctx, { language }) {
       const db = ctx.db<typeof schema>();
       const now = new Date();
       const due = await db
         .select()
         .from(schema.words)
-        .where(lte(schema.words.nextReviewAt, now))
+        .where(and(eq(schema.words.language, language), lte(schema.words.nextReviewAt, now)))
         .orderBy(asc(schema.words.nextReviewAt));
       const [upcoming] = await db
         .select({ nextReviewAt: schema.words.nextReviewAt })
         .from(schema.words)
-        .where(sql`${schema.words.nextReviewAt} > ${now.getTime()}`)
+        .where(and(eq(schema.words.language, language), sql`${schema.words.nextReviewAt} > ${now.getTime()}`))
         .orderBy(asc(schema.words.nextReviewAt))
         .limit(1);
       const [anchors, stickers] = await Promise.all([
@@ -919,15 +967,17 @@ export const Actions = {
 
   addWord: defineAction({
     description:
-      "Adds a Korean word manually (refusing duplicates already in the library); AI fills in pronunciation, etymology, collocations, and an example sentence.",
+      "Adds a word manually (refusing duplicates already in the library); AI fills in pronunciation, etymology, collocations, and an example sentence.",
     request: z.object({
+      language: languageInput,
       korean: z.string().trim().min(1).max(60),
       chinese: z.string().trim().max(100).default(""),
     }),
     response: z.object({ ok: z.boolean(), wordId: z.number().nullable(), error: z.string().nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const key = koreanKey(args.korean);
+      const { language } = args;
+      const key = wordKey(args.korean, language);
       const [existing] = await db
         .select()
         .from(schema.words)
@@ -947,27 +997,16 @@ export const Actions = {
       let exampleKo = "";
       let exampleZh = "";
       try {
-        const res = await ctx.inference.complete(
-          [
-            `韩语词「${args.korean}」${chinese ? `（中文意思：${chinese}）` : ""}。请补全以下信息：`,
-            WORD_FIELD_PROMPT,
-          ].join("\n"),
-          {
-            schema: z.object({
-              chinese: z.string(),
-              romanization: z.string(),
-              pronunciation: z.string().default(""),
-              etymology: z.string().default(""),
-              collocations: z.array(collocationSchema).max(2).default([]),
-              example_ko: z.string(),
-              example_zh: z.string(),
-            }),
-            timeout_secs: 60,
-          },
-        );
+        const prompt = [
+          `${language === "en" ? "英语" : "韩语"}词「${args.korean}」${chinese ? `（中文意思：${chinese}）` : ""}。请补全以下信息：`,
+          language === "en" ? ENGLISH_FIELD_PROMPT : WORD_FIELD_PROMPT,
+        ].join("\n");
+        const res = language === "en"
+          ? englishCard(await ctx.inference.complete(prompt, { schema: englishFields, timeout_secs: 60 }))
+          : await ctx.inference.complete(prompt, { schema: wordFieldsSchema.omit({ korean: true }), timeout_secs: 60 });
         chinese = chinese || res.chinese;
         romanization = res.romanization;
-        pronunciation = cleanPronunciation(args.korean, res.pronunciation);
+        pronunciation = cleanPronunciation(args.korean, res.pronunciation, language);
         etymology = res.etymology.trim();
         collocations = formatCollocations(res.collocations);
         exampleKo = res.example_ko;
@@ -981,6 +1020,7 @@ export const Actions = {
         .values({
           korean: args.korean,
           koreanKey: key,
+          language,
           chinese,
           romanization,
           pronunciation,
@@ -1003,7 +1043,7 @@ export const Actions = {
   }),
 
   updateWord: defineAction({
-    description: "Corrects a word's Korean, Chinese meaning, pronunciation, etymology, collocations, or example sentence.",
+    description: "Corrects a word's spelling, Chinese meaning, pronunciation, etymology, collocations, or example sentence.",
     request: z.object({
       wordId: z.number().int().positive(),
       korean: z.string().trim().min(1).max(60),
@@ -1018,7 +1058,9 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const key = koreanKey(args.korean);
+      const [current] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
+      if (!current) return { ok: false, error: "词条已删除" };
+      const key = wordKey(args.korean, current.language);
       const [clash] = await db
         .select()
         .from(schema.words)
@@ -1029,8 +1071,6 @@ export const Actions = {
           error: `词库里已经有「${clash.korean}」（${clash.chinese}），不能改成重复的词`,
         };
       }
-      const [current] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
-      if (!current) return { ok: false, error: "词条已删除" };
       const identityChanged = current.koreanKey !== key || current.chinese !== args.chinese;
       const [updated] = await db
         .update(schema.words)
@@ -1038,8 +1078,8 @@ export const Actions = {
           korean: args.korean,
           koreanKey: key,
           chinese: args.chinese,
-          romanization: args.romanization,
-          pronunciation: cleanPronunciation(args.korean, args.pronunciation),
+          romanization: current.language === "en" ? "" : args.romanization,
+          pronunciation: cleanPronunciation(args.korean, args.pronunciation, current.language),
           etymology: args.etymology,
           collocations: args.collocations,
           exampleKo: args.exampleKo,
@@ -1095,10 +1135,11 @@ export const Actions = {
 
   getSpeech: defineAction({
     description:
-      "Returns Korean text read aloud by Muse's own TTS voice, synthesized server-side for whoever opens the space, so playback works on phones without a Korean system voice and for read-only viewers too.",
+      "Returns Muse TTS audio in the chosen language, including for read-only viewers.",
     request: z.object({
+      language: languageInput,
       text: z.string().trim().min(1).max(200),
-      // "word" items are read as a Korean chunk (쇼핑백이에요) so loanwords
+      // Korean "word" items are read as a chunk (쇼핑백이에요) so loanwords
       // are not pronounced in English; sentences are read as-is.
       kind: z.enum(["word", "sentence"]).default("sentence"),
     }),
@@ -1112,10 +1153,10 @@ export const Actions = {
       dataBase64: z.string().nullable(),
       error: z.string().nullable(),
     }),
-    privileged: [privilegedContracts.synthesizeKoreanSpeech],
+    privileged: [privilegedContracts.synthesizeKoreanSpeech, privilegedContracts.synthesizeEnglishSpeech],
     async handler(ctx, args) {
       try {
-        const { url, dataBase64 } = await speechClip(ctx, args.text.trim(), args.kind);
+        const { url, dataBase64 } = await speechClip(ctx, args.text.trim(), args.kind, args.language);
         return { ok: true, url, dataBase64, error: null };
       } catch {
         return { ok: false, url: null, dataBase64: null, error: "发音合成失败，检查网络后重试" };
@@ -1125,18 +1166,18 @@ export const Actions = {
 
   warmSpeechCache: defineAction({
     description:
-      "Pre-generates Korean pronunciation audio for every word in the library that lacks a cached clip, so taps play instantly instead of waiting on live synthesis.",
-    request: z.object({}),
+      "Pre-generates pronunciation audio for every word in the selected library that lacks a cached clip, so taps play instantly instead of waiting on live synthesis.",
+    request: z.object({ language: languageInput }),
     response: z.object({
       ok: z.boolean(),
       warmed: z.number(),
       skipped: z.number(),
       failed: z.number(),
     }),
-    privileged: [privilegedContracts.synthesizeKoreanSpeech],
-    async handler(ctx) {
+    privileged: [privilegedContracts.synthesizeKoreanSpeech, privilegedContracts.synthesizeEnglishSpeech],
+    async handler(ctx, { language }) {
       const db = ctx.db<typeof schema>();
-      const rows = await db.select({ korean: schema.words.korean }).from(schema.words);
+      const rows = await db.select({ korean: schema.words.korean }).from(schema.words).where(eq(schema.words.language, language));
       let warmed = 0;
       let skipped = 0;
       let failed = 0;
@@ -1150,7 +1191,7 @@ export const Actions = {
           const text = row.korean.trim();
           if (!text) continue;
           try {
-            const clip = await speechClip(ctx, text, "word");
+            const clip = await speechClip(ctx, text, "word", language);
             if (clip.cached) skipped += 1;
             else if (clip.url) warmed += 1;
             else failed += 1;
@@ -1165,23 +1206,23 @@ export const Actions = {
   }),
 
   getReviewStats: defineAction({
-    description: "Returns due-review count and the due Korean words, for the daily review reminder.",
-    request: z.object({}),
+    description: "Returns due-review count and the due words, for the daily review reminder.",
+    request: z.object({ language: languageInput }),
     response: z.object({
       dueCount: z.number(),
       totalWords: z.number(),
       dueWords: z.array(z.string()),
     }),
-    async handler(ctx) {
+    async handler(ctx, { language }) {
       const db = ctx.db<typeof schema>();
       const now = new Date();
       const [due, [total]] = await Promise.all([
         db
           .select({ korean: schema.words.korean })
           .from(schema.words)
-          .where(lte(schema.words.nextReviewAt, now))
+          .where(and(eq(schema.words.language, language), lte(schema.words.nextReviewAt, now)))
           .orderBy(asc(schema.words.nextReviewAt)),
-        db.select({ count: sql<number>`count(*)` }).from(schema.words),
+        db.select({ count: sql<number>`count(*)` }).from(schema.words).where(eq(schema.words.language, language)),
       ]);
       return {
         dueCount: due.length,
