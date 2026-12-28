@@ -1,3 +1,65 @@
+import leven from "./vendor/leven.js";
+
+type SearchableWord = {
+  korean: string;
+  chinese: string;
+  romanization: string;
+  etymology: string;
+};
+
+function searchKey(text: string) {
+  return text.replace(/\s+/gu, "").normalize("NFC").toLowerCase();
+}
+
+// Require two shared characters. A two-character query can skip one
+// character (猫垫 → 猫窝垫), but a lone shared syllable isn't a typo match.
+function nearName(name: string, query: string): boolean {
+  if (name.length < 2 || query.length < 2) return false;
+  if (name.length === 2 && query.length === 2) return false;
+  if (Math.abs(name.length - query.length) <= 1 && leven(name, query) === 1) return true;
+  // Also find a misspelling inside a longer name, e.g. 体重器 → 电子体重秤.
+  if (query.length >= 3 && name.length > query.length) {
+    for (let start = 0; start <= name.length - query.length; start++) {
+      if (leven(name.slice(start, start + query.length), query) === 1) return true;
+    }
+  }
+  return false;
+}
+
+export function searchWords<T extends SearchableWord>(words: T[], query: string) {
+  const q = searchKey(query);
+  if (!q) return { words, hint: "" };
+  const exact: T[] = [];
+  const partial: T[] = [];
+  const related: T[] = [];
+  const chinese = /^\p{Script=Han}+$/u.test(q);
+  const candidates: { word: T; terms: string[] }[] = [];
+  for (const word of words) {
+    const ko = searchKey(word.korean);
+    const zh = searchKey(word.chinese);
+    const aliases = zh.split(/[；;、，,／/|]+/u);
+    if (ko === q || zh === q || aliases.includes(q)) exact.push(word);
+    else if (ko.includes(q) || zh.includes(q)) partial.push(word);
+    else if (searchKey(word.romanization).includes(q) || searchKey(word.etymology).includes(q)) related.push(word);
+    else if (q.length >= 2) candidates.push({ word, terms: chinese ? aliases : [ko] });
+  }
+  const direct = exact.concat(partial, related);
+  if (direct.length) return { words: direct, hint: "" };
+
+  // Only broaden the search on a miss. Keep guesses out of the word's definition.
+  const close = candidates.filter(({ terms }) => terms.some(name => nearName(name, q)));
+  if (close.length) return { words: close.map(hit => hit.word), hint: "你可能在找" };
+
+  // A shared prefix alone (猫抓板 → 猫窝垫) doesn't imply a translation.
+  if (chinese && q.length >= 3) {
+    for (const prefix of [q.slice(0, 2), q.slice(0, 1)]) {
+      const hits = candidates.filter(({ terms }) => terms.some(name => name.startsWith(prefix)));
+      if (hits.length) return { words: hits.map(hit => hit.word), hint: `没找到原词，以下以「${prefix}」开头` };
+    }
+  }
+  return { words: [], hint: "" };
+}
+
 const punctuation = /[,.;:?!，。；：？！…]+["'”’)\]」』]*/gu;
 const endsPhrase = /[,.;:?!，。；：？！…]["'”’)\]」』]*$/u;
 

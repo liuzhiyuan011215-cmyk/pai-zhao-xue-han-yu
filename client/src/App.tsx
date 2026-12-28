@@ -36,8 +36,9 @@ import {
 } from "lucide-react";
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import { GlassButton } from "./components/liquid-glass/glass-button";
 import { GlassCard } from "./components/liquid-glass/glass-card";
-import { sentenceTokens, sliceToPunctuation, speechChunks, targetTokens } from "./learning";
+import { searchWords, sentenceTokens, sliceToPunctuation, speechChunks, targetTokens } from "./learning";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -382,10 +383,13 @@ function Segmented<T extends string>({
 function SearchField({
   value,
   onChange,
+  onCancel,
 }: {
   value: string;
   onChange: (v: string) => void;
+  onCancel?: () => void;
 }) {
+  const inputRef = useRef<HTMLInputElement>(null);
   const clearRef = useRef<HTMLButtonElement>(null);
   const scale = useRef<Spring>({ x: value ? 1 : 0, v: 0 });
   const raf = useRef(0);
@@ -420,11 +424,19 @@ function SearchField({
   }, [hasText]);
 
   return (
-    <div className="flex h-10 items-center gap-2 rounded-full bg-[var(--fill)] pl-3.5 pr-1.5">
+    <div className="word-search flex h-10 min-w-0 flex-1 items-center gap-2 rounded-full bg-[var(--fill)] pl-3.5 pr-1.5">
       <Search size={17} className="shrink-0 text-[var(--dim)]" aria-hidden="true" />
       <input
         {...FIELDS.listWords.query}
+        ref={inputRef}
         aria-label="搜索单词"
+        autoFocus={!!onCancel}
+        enterKeyHint="search"
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Enter") e.currentTarget.blur();
+          if (e.key === "Escape") onCancel?.();
+        }}
         placeholder="搜韩语 / 中文 / 汉字词 / 罗马音"
         className="min-h-0 min-w-0 flex-1 bg-transparent text-base text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
         value={value}
@@ -435,7 +447,11 @@ function SearchField({
         type="button"
         aria-label="清除搜索"
         tabIndex={hasText ? 0 : -1}
-        onClick={() => onChange("")}
+        disabled={!hasText}
+        onClick={() => {
+          onChange("");
+          inputRef.current?.focus();
+        }}
         className="flex h-6 min-h-6 w-6 shrink-0 touch-manipulation items-center justify-center rounded-full bg-[var(--fill-strong)] text-[var(--dim)] will-change-transform"
         style={{ pointerEvents: hasText ? "auto" : "none", opacity: hasText ? 1 : 0 }}
       >
@@ -1680,11 +1696,13 @@ function StickerTile({
   word,
   index,
   speed,
+  showChinese,
   onSelect,
 }: {
   word: Word;
   index: number;
   speed: number;
+  showChinese: boolean;
   onSelect: (w: Word) => void;
 }) {
   const [tapTick, setTapTick] = useState(0);
@@ -1750,7 +1768,7 @@ function StickerTile({
 
       <button
         type="button"
-        aria-label={`打开 ${word.korean} 贴纸舞台与例句`}
+        aria-label={`打开 ${word.korean}，${word.chinese} 贴纸舞台与例句`}
         onPointerDown={() => {
           prefetchSpeech(word.korean, "word");
           if (word.exampleKo) prefetchSpeech(word.exampleKo);
@@ -1767,8 +1785,11 @@ function StickerTile({
             className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[var(--warm)] ring-2 ring-white"
           />
         )}
-        <span lang="ko" className="max-w-full truncate text-[16px] font-extrabold leading-snug tracking-tight">
-          {word.korean}
+        <span className="min-w-0">
+          <span lang="ko" className="block truncate text-[16px] font-extrabold leading-snug tracking-tight">
+            {word.korean}
+          </span>
+          {showChinese && <span className="block truncate text-sm font-normal">{word.chinese}</span>}
         </span>
       </button>
     </div>
@@ -3065,19 +3086,10 @@ function LibraryView({
     [all],
   );
 
-  const list = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return all.filter((w) => {
-      if (filter === "due" && !w.due) return false;
-      if (filter === "mastered" && w.stage < MASTERED_STAGE) return false;
-      if (!q) return true;
-      return (
-        w.korean.toLowerCase().includes(q) ||
-        w.chinese.includes(q) ||
-        w.romanization.toLowerCase().includes(q) ||
-        w.etymology.toLowerCase().includes(q)
-      );
-    });
+  const { words: list, hint } = useMemo(() => {
+    const scope = filter === "due" ? all.filter((w) => w.due)
+      : filter === "mastered" ? all.filter((w) => w.stage >= MASTERED_STAGE) : all;
+    return searchWords(scope, query);
   }, [all, filter, query]);
 
   const exportTsv = () => {
@@ -3175,6 +3187,7 @@ function LibraryView({
           {query ? "没搜到这个词" : filter === "due" ? "目前没有待复习的词" : filter === "mastered" ? "还没有已掌握的词，继续复习吧" : "词库还是空的，去拍第一张照片吧"}
         </p>
       )}
+      {hint && <p role="status" className="mt-4 px-1 text-sm text-[var(--dim)]">{hint}</p>}
       {list.length > 0 && (
         <div className="mt-4 overflow-hidden rounded-[20px] bg-[var(--surface)] [&>*+*]:border-t [&>*+*]:border-[var(--border)]">
           {list.map((w) => (
@@ -3213,6 +3226,8 @@ export function App() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("photos");
   const [homeView, setHomeView] = useState<HomeViewMode>("stickers");
+  // null closes the search toolbar. An empty string keeps it open for typing.
+  const [wallQuery, setWallQuery] = useState<string | null>(null);
   const [photoId, setPhotoId] = useState<number | null>(null);
   const [selectedWordId, setSelectedWordId] = useState<number | null>(null);
   const [selectedPhotoContextId, setSelectedPhotoContextId] = useState<number | null>(null);
@@ -3267,11 +3282,13 @@ export function App() {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [nextDueAt, home.dataUpdatedAt, queryClient]);
-  // Keep the open word sheet in sync with fresh data after edits.
+  // Home only returns the newest 60 cards. Share the library cache for larger walls.
+  const searching = tab === "photos" && photoId == null && !!wallQuery?.trim();
+  const needsLibrary = searching && !!home.data && home.data.totalWords > home.data.recentWords.length;
   const allWords = useQuery({
     queryKey: ["words", ""],
     queryFn: () => api.listWords({ query: "" }),
-    enabled: selectedWordId != null && selectedPhotoContextId == null,
+    enabled: needsLibrary || (selectedWordId != null && selectedPhotoContextId == null),
   });
   const contextId = revealQueue?.photoId ?? selectedPhotoContextId;
   const contextPhoto = useQuery({
@@ -3323,6 +3340,7 @@ export function App() {
         ? `识别 ${res.wordCount} 个词，新词 ${res.newWordCount} 个，${res.knownWordCount} 个已在词库。` : "");
       stopSpeech();
       setSelectedWordId(null);
+      setWallQuery(null);
       setTab("photos");
       if (detail?.words.length) {
         setRevealQueue({ photoId: id, ids: detail.words.map((word) => word.id), index: 0 });
@@ -3386,7 +3404,12 @@ export function App() {
   const duePreview: Word[] = home.data?.duePreview ?? [];
   const totalWords = home.data?.totalWords ?? 0;
   const dueCount = home.data?.dueCount ?? 0;
-  const dateGroups = useMemo(() => groupWordsByDate(recentWords), [recentWords]);
+  const wallWords = needsLibrary ? allWords.data?.words : recentWords;
+  const wallGroups = useMemo(() => {
+    if (!searching || wallQuery == null) return groupWordsByDate(recentWords);
+    const { words, hint } = searchWords(wallWords ?? [], wallQuery);
+    return words.length ? [{ key: "search", label: hint || "搜索结果", words }] : [];
+  }, [searching, recentWords, wallWords, wallQuery]);
 
   // Auto-cut stickers for every word on the home wall that lacks one
   // (backfills the existing library on first open, then only new words).
@@ -3516,29 +3539,55 @@ export function App() {
           <LibraryView speed={speed} onWord={(w) => { stopSpeech(); openWord(w, null); }} />
         ) : (
           <div>
-            {/* Ultra-clean top bar: editorial switch + album button */}
-            <div className="flex items-center justify-between gap-2">
-              <Segmented<HomeViewMode>
-                variant="small"
-                ariaLabel="首页展示切换"
-                value={homeView}
-                onChange={setHomeView}
-                options={[
-                  { value: "stickers", label: "贴纸墙" },
-                  { value: "album", label: `原图 ${photos.length}` },
-                ]}
-              />
-              <div className="flex shrink-0 items-center gap-2">
-                <Press
-                  disabled={compressing}
-                  onClick={() => albumRef.current?.click()}
-                  ariaLabel="从相册选照片"
-                  className="flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text)] shadow-sm"
-                >
-                  <ImagePlus size={15} className="text-[var(--warm)]" /> 相册
-                </Press>
-                <SpeedToggle speed={speed} setSpeed={setSpeed} />
-              </div>
+            {/* pr-3: the glass search button's canvas keeps ~27px of shadow
+                room past its right edge; inset the bar so it stays on-screen. */}
+            <div className="sticky z-20 bg-[var(--bg)] py-1 pr-3" style={{ top: "env(safe-area-inset-top, 0px)" }}>
+              {wallQuery == null ? (
+                <div className="flex items-center justify-between gap-2">
+                  <Segmented<HomeViewMode>
+                    variant="small"
+                    ariaLabel="首页展示切换"
+                    value={homeView}
+                    onChange={setHomeView}
+                    options={[
+                      { value: "stickers", label: "贴纸墙" },
+                      { value: "album", label: `原图 ${photos.length}` },
+                    ]}
+                  />
+                  <div className="flex shrink-0 items-center gap-2">
+                    <Press
+                      disabled={compressing}
+                      onClick={() => albumRef.current?.click()}
+                      ariaLabel="从相册选照片"
+                      className="flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text)] shadow-sm"
+                    >
+                      <ImagePlus size={15} className="text-[var(--warm)]" /> 相册
+                    </Press>
+                    <GlassButton
+                      aria-label="搜索单词"
+                      className="w-10 !px-0 [&_svg]:size-5!"
+                      pull={false}
+                      onClick={() => setWallQuery("")}
+                    >
+                      <Search aria-hidden="true" />
+                    </GlassButton>
+                  </div>
+                </div>
+              ) : (
+                <div className="wall-search-bar flex items-center gap-3">
+                  <SearchField
+                    value={wallQuery}
+                    onChange={(value) => {
+                      setWallQuery(value);
+                      if (window.scrollY > 0) window.scrollTo(0, 0);
+                    }}
+                    onCancel={() => setWallQuery(null)}
+                  />
+                  <button type="button" className="h-10 text-base text-[var(--text)]" onClick={() => setWallQuery(null)}>
+                    取消
+                  </button>
+                </div>
+              )}
             </div>
 
             <input ref={cameraRef} type="file" accept="image/*" capture="environment" aria-label="拍照" className="hidden" onChange={handleFile} />
@@ -3561,7 +3610,7 @@ export function App() {
               uploadError && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{uploadError}</p>
             )}
 
-            {dueCount > 0 && !pending && (
+            {dueCount > 0 && !pending && wallQuery == null && (
               <button
                 type="button"
                 onClick={() => { stopSpeech(); setTab("review"); }}
@@ -3589,7 +3638,7 @@ export function App() {
             {home.isPending && <p className="py-12 text-center text-[var(--dim)]">加载中…</p>}
             {home.isError && <p className="py-12 text-center text-[var(--dim)]">加载失败，请重新打开</p>}
 
-            {home.data && totalWords === 0 && photos.length === 0 && !pending && (
+            {home.data && totalWords === 0 && photos.length === 0 && !pending && !searching && (
               <div className="py-20 text-center">
                 <p className="date-serif text-2xl font-medium text-[var(--text)]">拍下身边的第一个物品</p>
                 <p className="mx-auto mt-2.5 max-w-xs text-sm leading-relaxed text-[var(--dim)]">
@@ -3598,19 +3647,25 @@ export function App() {
               </div>
             )}
 
-            {(recentWords.length > 0 || photos.length > 0) && (
-              <div className="mt-6 pb-16">
-                {homeView === "stickers" ? (
-                  dateGroups.length > 0 ? (
+            {(recentWords.length > 0 || photos.length > 0 || searching) && (
+              <div className={searching ? "mt-3 pb-16" : "mt-6 pb-16"}>
+                {homeView === "stickers" || wallQuery != null ? (
+                  wallGroups.length > 0 ? (
                     <div className="space-y-9">
-                      {dateGroups.map((group) => (
+                      {wallGroups.map((group) => (
                         <section key={group.key}>
-                          <header className="mb-5 px-1">
-                            <h2 className="date-serif text-[28px] font-medium leading-tight tracking-tight text-[var(--text)]">
-                              {group.label}
-                            </h2>
-                            <p className="mt-0.5 text-xs text-[var(--dim)]">{group.words.length} 个单词</p>
-                          </header>
+                          {searching ? (
+                            <p role="status" className="mb-2 px-1 text-sm text-[var(--dim)]">
+                              {group.label} · {group.words.length} 个
+                            </p>
+                          ) : (
+                            <header className="mb-5 px-1">
+                              <h2 className="date-serif text-[28px] font-medium leading-tight tracking-tight text-[var(--text)]">
+                                {group.label}
+                              </h2>
+                              <p className="mt-0.5 text-xs text-[var(--dim)]">{group.words.length} 个单词</p>
+                            </header>
+                          )}
                           <div className="grid grid-cols-2 gap-x-5 gap-y-8">
                             {group.words.map((w, i) => (
                               <StickerTile
@@ -3618,13 +3673,14 @@ export function App() {
                                 word={w}
                                 index={i}
                                 speed={speed}
+                                showChinese={searching}
                                 onSelect={(word) => openWord(word, null, group.words)}
                               />
                             ))}
                           </div>
                         </section>
                       ))}
-                      {totalWords > recentWords.length && (
+                      {!searching && totalWords > recentWords.length && (
                         <Press
                           onClick={() => { stopSpeech(); setTab("library"); }}
                           className="glass-plain flex h-11 w-full items-center justify-center rounded-full bg-[var(--surface)] text-sm font-medium text-[var(--text)]"
@@ -3633,8 +3689,14 @@ export function App() {
                         </Press>
                       )}
                     </div>
+                  ) : needsLibrary && !allWords.data && allWords.isError ? (
+                    <button type="button" className="w-full py-10 text-sm text-[var(--accent)]" onClick={() => allWords.refetch()}>
+                      词库加载失败，点此重试
+                    </button>
                   ) : (
-                    <p className="py-10 text-center text-sm text-[var(--dim)]">还没有收集到贴纸，点下方快门拍一张试试</p>
+                    <p role="status" className="py-10 text-center text-sm text-[var(--dim)]">
+                      {!wallWords ? "正在搜索词库…" : searching ? "没搜到这个词，试试其他中文或韩文" : "还没有收集到贴纸，点下方快门拍一张试试"}
+                    </p>
                   )
                 ) : photos.length > 0 ? (
                   <div className="grid grid-cols-2 gap-3.5">
@@ -3666,7 +3728,7 @@ export function App() {
             )}
 
             {/* Floating CapWords-style four-color orbiting shutter above the bottom nav */}
-            {!pending && (
+            {!pending && wallQuery == null && (
               <div
                 className="pointer-events-none fixed inset-x-0 z-30 flex justify-center"
                 style={{ bottom: "calc(env(safe-area-inset-bottom, 0px) + 5.75rem)" }}
@@ -3695,6 +3757,7 @@ export function App() {
           value={tab}
           onChange={(key) => {
             stopSpeech();
+            setWallQuery(null);
             setTab(key);
             if (key === "photos") {
               setPhotoId(null);

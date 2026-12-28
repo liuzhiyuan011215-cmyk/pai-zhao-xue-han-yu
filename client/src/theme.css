@@ -74,6 +74,11 @@
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2.25rem;
   }
+  html, body {
+    /* The liquid-glass canvas overhangs its button by a few px at the
+       screen edge; clip it so the page never scrolls sideways. */
+    overflow-x: clip;
+  }
   body {
     font-family: -apple-system, BlinkMacSystemFont, system-ui, "PingFang SC",
       "Microsoft YaHei", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
@@ -326,4 +331,36 @@
   z-index: 10;
   padding-block: 0.5rem;
   background: var(--bg);
+}
+
+/* Put focus on the entire rounded field, including in a Muse WebView. */
+.word-search input,
+.word-search input:focus,
+.word-search input:focus-visible {
+  -webkit-appearance: none;
+  appearance: none;
+  border: 0 !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  caret-color: var(--warm);
+}
+.word-search:focus-within {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--fill-strong), 0 2px 8px var(--border);
+}
+@media (pointer: fine), (forced-colors: active) {
+  .word-search:focus-within {
+    outline: 2px solid var(--warm);
+    outline-offset: 2px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wall-search-bar {
+    transform-origin: right center;
+    animation: open-wall-search 180ms ease-out;
+  }
+  @keyframes open-wall-search {
+    from { opacity: 0; transform: translateX(8px) scale(.97); }
+  }
 }

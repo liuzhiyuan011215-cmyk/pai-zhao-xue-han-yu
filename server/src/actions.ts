@@ -124,13 +124,26 @@ function toWordOut(
   };
 }
 
+// A sticker row can point at a blob that no longer exists (observed
+// 2026-12-28: 머그컵). Serving its URL makes the client request a 404;
+// returning null instead lets the client auto-regenerate the cutout.
+async function liveStickerUrl(ctx: Ctx, key: string): Promise<string | null> {
+  if (!key) return null;
+  try {
+    if (!(await ctx.blobs.head(key))) return null;
+  } catch {
+    // Existence check unavailable: fall through to the URL as before.
+  }
+  return ctx.blobs.getUrl(key).catch(() => null);
+}
+
 async function stickerUrlsFor(ctx: Ctx, rows: WordRow[]): Promise<Map<number, string>> {
   const map = new Map<number, string>();
   const withSticker = rows.filter((r) => Boolean(r.stickerBlobKey));
   if (withSticker.length === 0) return map;
   await Promise.all(
     withSticker.map(async (r) => {
-      const url = await ctx.blobs.getUrl(r.stickerBlobKey).catch(() => null);
+      const url = await liveStickerUrl(ctx, r.stickerBlobKey);
       if (url) map.set(r.id, url);
     }),
   );
@@ -664,7 +677,7 @@ export const Actions = {
         .where(eq(schema.wordAnchors.wordId, row.id));
       const [url, stickerUrl] = await Promise.all([
         ctx.blobs.getUrl(photo.blobKey),
-        row.stickerBlobKey ? ctx.blobs.getUrl(row.stickerBlobKey).catch(() => null) : Promise.resolve(null),
+        liveStickerUrl(ctx, row.stickerBlobKey),
       ]);
       ctx.invalidateQueries();
       return {
@@ -730,7 +743,7 @@ export const Actions = {
       const [word] = await db.select().from(schema.words).where(eq(schema.words.id, args.wordId));
       if (!word) return fail("这个词不存在了");
       if (word.stickerBlobKey && !args.force) {
-        const existing = await ctx.blobs.getUrl(word.stickerBlobKey).catch(() => null);
+        const existing = await liveStickerUrl(ctx, word.stickerBlobKey);
         if (existing) return { ok: true, stickerUrl: existing, error: null };
         // Row points at a missing blob: fall through and regenerate.
       }
